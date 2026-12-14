@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -80,8 +81,18 @@ class ExtensionReceipts:
 
     @staticmethod
     def _read_file(path: Path) -> RequestReceipt:
-        with path.open("rb") as stream:
-            raw = stream.read(64 * 1024 + 1)
+        # Windows может ненадолго заблокировать чтение при замене записи.
+        for attempt in range(3):
+            try:
+                with path.open("rb") as stream:
+                    raw = stream.read(64 * 1024 + 1)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(.02 * (attempt + 1))
+                if path.resolve() != path:
+                    raise ValueError("Папка истории загрузок недоступна")
         if len(raw) > 64 * 1024:
             raise ValueError("Слишком большая запись")
         return RequestReceipt.model_validate_json(raw)
@@ -89,6 +100,7 @@ class ExtensionReceipts:
     def queue(self) -> dict[str, RequestReceipt]:
         if self._queue is None:
             entries = {}
+            locked = False
             if self.root.resolve() != self.root:
                 raise ValueError("Папка истории загрузок недоступна")
             for path in self.root.glob("*.json"):
@@ -98,8 +110,13 @@ class ExtensionReceipts:
                     receipt = self._read_file(path)
                     if receipt.queue_entry and self._path(receipt.queue_entry.job_id) == path:
                         entries[receipt.queue_entry.job_id] = receipt
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if isinstance(exc, PermissionError):
+                        locked = True
                     logger.warning("Не удалось прочитать запись очереди %s", path.name)
+            if locked:
+                # Не сохраняем неполную очередь до следующего запуска приложения.
+                return entries
             self._queue = entries
         return self._queue.copy()
 

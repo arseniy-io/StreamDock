@@ -1096,13 +1096,14 @@ class TaskManager:
 
     def _end_extension_request(self, task: TaskRecord) -> None:
         with self._lock:
-            task.request_running = False
-            if not task.discard_download:
+            discard = task.discard_download
+            if not discard:
                 self._remember_request_result(task)
                 if task.status in {"completed", "cancelled"} or (task.status == "failed" and not task.can_resume):
                     self._extension_sources.pop(task.task_id, None)
-                return
-        self._run_extension_cancellation(task, collect_bundle=True)
+            task.request_running = False
+        if discard:
+            self._run_extension_cancellation(task, collect_bundle=True)
 
     def _discard_request_checkpoint(self, task: TaskRecord, *, include_hidden_owner: bool = False) -> None:
         checkpoint = task.download_checkpoint

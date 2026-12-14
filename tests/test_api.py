@@ -304,10 +304,24 @@ def test_extension_dns_failure_reports_retry_or_recovers_accepted_request(monkey
     assert response.json() == {"task_id": "already-accepted"}
 
 
-def test_create_file_transcription_streams_to_managed_temporary_file(monkeypatch) -> None:
+def test_create_file_transcription_streams_to_managed_temporary_file(monkeypatch, tmp_path) -> None:
     task = TaskRecord(task_id="file-transcription-task")
+    # Как и короткий путь Windows, такой TEMP ведёт в ту же папку, но записан иначе.
+    (tmp_path / "nested").mkdir()
+    alias = tmp_path / "nested" / ".."
+
+    def make_upload_dir(*, prefix, dir=None):
+        folder = (dir or alias) / (prefix + "test")
+        folder.mkdir()
+        return str(folder)
+
+    monkeypatch.setattr("app.api.tasks.tempfile.gettempdir", lambda: str(alias))
+    monkeypatch.setattr("app.api.tasks.tempfile.mkdtemp", make_upload_dir)
 
     def fake_create(source_path, original_name, **options):
+        assert source_path == source_path.resolve()
+        assert source_path.parent.parent == tmp_path.resolve()
+        assert options["temporary_upload"] is True
         assert source_path.name == "source.mp4"
         assert source_path.read_bytes() == b"local-media"
         assert original_name == "Мой урок.mp4"

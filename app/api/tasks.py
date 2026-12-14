@@ -281,11 +281,14 @@ async def create_file_transcription(
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > MAX_LOCAL_MEDIA_SIZE:
         raise HTTPException(status_code=413, detail="Файл слишком большой. Максимальный размер - 20 ГБ")
-    free_space = shutil.disk_usage(tempfile.gettempdir()).free
+    # В Windows TEMP может содержать короткое имя (8.3). Создаём копию сразу
+    # по полному пути, чтобы проверка владельца файла не приняла его за подмену.
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    free_space = shutil.disk_usage(temp_root).free
     if content_length and content_length.isdigit() and free_space < int(content_length) + 512 * 1024**2:
         raise HTTPException(status_code=507, detail="Недостаточно свободного места для временной копии файла")
 
-    upload_directory = Path(tempfile.mkdtemp(prefix="local-media-upload-"))
+    upload_directory = Path(tempfile.mkdtemp(prefix="local-media-upload-", dir=temp_root))
     upload_path = upload_directory / f"source{suffix}"
     written = 0
     uploaded_hash = hashlib.sha256()

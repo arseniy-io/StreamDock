@@ -1,12 +1,14 @@
 import time
+from pathlib import Path
 from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.models.schemas import QueueEntry
 from app.services.downloader import DownloadCancelled, VideoAnalysisError
-from app.services.extension_requests import RequestRejected
+from app.services.extension_requests import ExtensionReceipts, RequestReceipt, RequestRejected
 from app.services.task_manager import TaskManager
 
 
@@ -89,6 +91,60 @@ def test_old_request_cannot_cancel_the_new_owner_of_saved_parts(monkeypatch, tmp
     assert new.files == [tmp_path / "ready.mp4"]
 
 
+def test_request_stays_running_until_final_receipt_is_written(monkeypatch, tmp_path):
+    manager = TaskManager(tmp_path)
+    writing, release = Event(), Event()
+    write = manager._receipts.write
+
+    def blocked_write(request_id, receipt):
+        if receipt.state == "failed":
+            writing.set()
+            assert release.wait(3)
+        write(request_id, receipt)
+
+    def download(*args, **kwargs):
+        raise VideoAnalysisError("Соединение прервалось")
+
+    monkeypatch.setattr(manager._receipts, "write", blocked_write)
+    monkeypatch.setattr("app.services.task_manager.download_extension_stream", download)
+    task = submit(manager, "slow-receipt")
+    try:
+        assert writing.wait(3)
+        assert task.request_running
+    finally:
+        release.set()
+    until(lambda: not task.request_running)
+    assert ExtensionReceipts(tmp_path).read(task.task_id).state == "failed"
+
+
+def test_locked_receipt_is_retried_and_not_cached_as_missing(monkeypatch, tmp_path):
+    receipts = ExtensionReceipts(tmp_path)
+    entry = QueueEntry(job_id="locked-receipt", title="Ролик", queued_at=1)
+    saved = RequestReceipt(state="interrupted", queue_entry=entry)
+    receipts.write(entry.job_id, saved)
+    target = next(receipts.root.glob("*.json"))
+    original_open = Path.open
+    blocked = True
+    attempts = 0
+
+    def open_receipt(path, *args, **kwargs):
+        nonlocal attempts
+        if path == target:
+            attempts += 1
+            if blocked or attempts == 1:
+                raise PermissionError("Запись временно занята")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_receipt)
+    with pytest.raises(PermissionError):
+        receipts.read(entry.job_id)
+    assert receipts.queue() == {}
+    blocked, attempts = False, 0
+    assert receipts.read(entry.job_id) == saved
+    assert attempts == 2
+    assert receipts.queue() == {entry.job_id: saved}
+
+
 def test_restart_resumes_interrupted_request_and_recognizes_completed_file(monkeypatch, tmp_path):
     received = Event()
     calls = []
@@ -114,13 +170,15 @@ def test_restart_resumes_interrupted_request_and_recognizes_completed_file(monke
     first = submit(previous, "persistent-request")
     assert received.wait(3)
     assert previous.cancel_all() == 1
-    until(lambda: first.status == "failed" and first.can_resume)
+    until(lambda: not first.request_running)
+    assert first.status == "failed" and first.can_resume
     restarted = TaskManager(tmp_path)
     assert restarted.extension_request_state("persistent-request") == {"state": "interrupted", "recoverable": True}
     resumed = submit(restarted, "persistent-request")
     assert resumed.task_id == first.task_id
+    until(lambda: not resumed.request_running)
     restored = TaskManager(tmp_path)
-    until(lambda: restored.extension_request_state("persistent-request")["state"] == "completed")
+    assert restored.extension_request_state("persistent-request")["state"] == "completed"
     assert submit(restored, "persistent-request").files == [tmp_path / "ready.mp4"]
     assert restored.extension_request_state("persistent-request", cancel=True, only_unaccepted=True)["state"] == "completed"
     assert restored.extension_request_state("persistent-request", cancel=True)["state"] == "cancelling"
