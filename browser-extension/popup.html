@@ -31,7 +31,7 @@
         </div>
         <div class="connection-actions">
           <button class="primary-button compact-button" id="startButton" type="button" disabled>Запустить</button>
-          <button class="secondary-button compact-button danger-button" id="stopButton" type="button" hidden disabled>Остановить</button>
+          <button class="secondary-button compact-button danger-button" id="stopButton" type="button" hidden disabled>Остановить StreamDock</button>
         </div>
       </section>
 
@@ -40,27 +40,32 @@
           <span class="pulse-dot" aria-hidden="true"></span>
           <div>
             <strong id="activeJobTitle">Идёт загрузка</strong>
-            <p id="activeJobText">Откройте постоянную страницу, чтобы видеть прогресс.</p>
+            <p id="activeJobText">Откройте очередь, чтобы видеть прогресс.</p>
           </div>
         </div>
-        <button class="secondary-button" id="openProgressButton" type="button">Открыть загрузку</button>
       </section>
 
       <section class="content-section" aria-labelledby="streamsTitle">
         <div class="section-heading">
-          <h2 id="streamsTitle">Найденные потоки</h2>
+          <h2 id="streamsTitle">Видео со звуком</h2>
           <span class="count-badge" id="streamCount">0</span>
+        </div>
+        <div class="instagram-details" id="instagramDetailsOption" hidden>
+          <label><input id="instagramIncludeDetails" type="checkbox" checked aria-describedby="instagramDetailsHint"><span><strong>Сохранить подробную информацию о ролике</strong><small id="instagramDetailsHint">Автор, дата публикации, описание, доступная статистика и обложка</small></span></label>
+          <p class="stream-card__warning" id="instagramDetailsError" role="status" aria-live="polite"></p>
         </div>
         <div class="stream-list" id="streamList"></div>
         <div class="empty-state" id="emptyState" hidden>
-          <strong>Поток пока не найден</strong>
+          <strong>Видео со звуком пока не найдено</strong>
           <p>Запустите видео на странице на несколько секунд и нажмите обновить.</p>
         </div>
       </section>
 
       <p class="privacy-note">Адрес видео и данные доступа передаются только приложению на этом компьютере.</p>
+      <button class="secondary-button" id="openProgressButton" type="button">Открыть очередь</button>
       <button class="secondary-button" id="openAppButton" type="button" disabled>Открыть приложение</button>
     </main>
-    <script src="popup.js"></script>
+  <script src="media-candidates.js"></script>
+  <script src="popup.js"></script>
   </body>
 </html>

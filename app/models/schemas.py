@@ -1,6 +1,7 @@
 from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
+from app.models.instagram_details import BrowserInstagramDetails, FileRole
 
 
 class VideoInfoRequest(BaseModel):
@@ -58,6 +59,7 @@ class TimeRangeRequest(BaseModel):
 class VideoDownloadRequest(TimeRangeRequest):
     url: HttpUrl
     height: int = Field(ge=144, le=4320)
+    include_details: bool = False
 
 
 class AudioDownloadRequest(TimeRangeRequest):
@@ -68,6 +70,9 @@ class AudioDownloadRequest(TimeRangeRequest):
 
 class TranscriptionRequest(TimeRangeRequest):
     url: HttpUrl
+    include_details: bool = False
+    client_request_id: str | None = Field(default=None, min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    video_height: int | None = Field(default=None, ge=144, le=4320)
     engine: Literal["whisper", "gigaam", "hybrid"] = "hybrid"
     model: Literal["tiny", "base", "small", "medium", "large-v3"] = "large-v3"
     language: Literal["auto", "ru", "en"] = "auto"
@@ -163,11 +168,48 @@ class ExtensionStreamDownloadRequest(BaseModel):
     title: str = Field(default="Видео со страницы", min_length=1, max_length=240)
     stream_kind: Literal["hls", "dash", "video", "audio", "unknown"] = "unknown"
     request_headers: dict[str, str] = Field(default_factory=dict, max_length=5)
+    include_transcription: bool = False
+    include_details: bool = False
+    instagram_details: BrowserInstagramDetails | None = None
+    instagram_media_url: HttpUrl | None = None
     client_request_id: str | None = Field(default=None, min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class BrowserDownloadRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=240)
+    total_bytes: int = Field(gt=0, le=20 * 1024 * 1024 * 1024)
+    mime_type: Literal["video/mp4", "video/webm", "video/quicktime"] = "video/mp4"
+    client_request_id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
 
 
 class TaskCreatedResponse(BaseModel):
     task_id: str
+    bundle_id: str | None = None
+    folder_name: str | None = None
+
+
+class ExtensionRequestResponse(BaseModel):
+    state: Literal["missing", "active", "interrupted", "completed", "failed", "cancelling", "cancel_failed", "cancelled"]
+    task_id: str | None = None
+    recoverable: bool = False
+    error: str | None = None
+
+
+class QueueEntry(BaseModel):
+    job_id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    title: str = Field(min_length=1, max_length=260)
+    source_host: str = Field(default="", max_length=255, pattern=r"^[\w.-]*$")
+    queued_at: int = Field(ge=0, le=9_007_199_254_740_991)
+
+
+class ObservedQueueEntry(QueueEntry):
+    finished: Literal["completed", "failed", "cancelled"] | None = None
+
+
+class InstagramResumeRequest(BaseModel):
+    request_headers: dict[str, str] = Field(default_factory=dict, max_length=5)
+    instagram_media_url: HttpUrl | None = None
+    instagram_details: BrowserInstagramDetails | None = None
 
 
 class ShutdownResponse(BaseModel):
@@ -179,6 +221,7 @@ class TaskFileInfo(BaseModel):
     name: str
     size: int
     download_url: str
+    role: FileRole = "other"
 
 
 class TaskItemError(BaseModel):
@@ -193,14 +236,41 @@ class TaskStatusResponse(BaseModel):
     progress: float | None = Field(default=0, ge=0, le=100)
     message: str
     error: str | None = None
+    can_resume: bool = False
+    interrupted: bool = False
+    media_ready: bool = False
     processed_seconds: float | None = Field(default=None, ge=0)
     total_seconds: float | None = Field(default=None, ge=0)
     eta_seconds: float | None = Field(default=None, ge=0)
     downloaded_bytes: int | None = Field(default=None, ge=0)
     total_bytes: int | None = Field(default=None, ge=0)
     speed_bytes_per_second: float | None = Field(default=None, ge=0)
+    video_quality: int | None = Field(default=None, gt=0)
     files: list[TaskFileInfo] = Field(default_factory=list)
+    folder_name: str | None = None
+    bundle_id: str | None = None
+    include_details: bool = False
+    details_status: str = "disabled"
+    warnings: list[str] = Field(default_factory=list)
+    has_editable_transcript: bool = False
     item_errors: list[TaskItemError] = Field(default_factory=list)
+
+
+class DownloadQueueItem(QueueEntry):
+    updated_at: int
+    can_clear: bool
+    task: TaskStatusResponse
+
+
+class DownloadQueueResponse(BaseModel):
+    jobs: list[DownloadQueueItem]
+    removed: list[str]
+
+
+class DownloadQueueClearResponse(BaseModel):
+    removed: list[str]
+    kept_active: list[str]
+    errors: dict[str, str]
 
 
 class TranscriptContentResponse(BaseModel):

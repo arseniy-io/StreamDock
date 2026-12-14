@@ -32,7 +32,8 @@ from app.services.downloader import (
     validate_time_range,
     validate_video_url,
 )
-from app.services.file_manager import sanitize_filename, unique_output_stem
+from app.services.file_manager import finished_downloads, publish_outputs, sanitize_filename
+from app.services.instagram import canonical_instagram_url
 from app.services.gigaam_transcriber import (
     GIGAAM_DISPLAY_NAME,
     SAMPLE_RATE,
@@ -193,6 +194,7 @@ def transcribe_video(
                     remove_short_fragments,
                     progress_callback,
                     selected_range,
+                    cancel_event=cancel_event,
                     speakers_enabled=diarize_speakers,
                 )
 
@@ -245,6 +247,9 @@ def transcribe_local_file(
     custom_terms: tuple[str, ...] = (),
     diarize_speakers: bool = False,
     speaker_count: int | None = None,
+    source_url: str | None = None,
+    timestamp_offset: float = 0.0,
+    inference_queue_timeout: float | None = None,
 ) -> list[Path]:
     path = source_path.resolve()
     if not path.is_file() or path.suffix.lower() not in SUPPORTED_LOCAL_MEDIA_EXTENSIONS:
@@ -257,15 +262,20 @@ def transcribe_local_file(
     except ValueError as exc:
         raise TranscriptionError(str(exc)) from exc
     safe_name = sanitize_filename(Path(original_name).name, fallback=f"медиа{path.suffix.lower()}")
+    source_info = {"title": Path(safe_name).stem}
+    if source_url and canonical_instagram_url(source_url):
+        # Имя комплекта содержит служебный shortcode, а не слова из речи.
+        # Сохраняем его в заголовке MD, но не подсказываем его модели.
+        source_info["recognition_title"] = "Ролик"
     progress_callback("preparing_audio", None, "Проверяем локальный медиафайл", None)
     return _transcribe_source(
         path,
         output_directory,
         progress_callback,
         cancel_event,
-        source_info={"title": Path(safe_name).stem},
-        source_value=safe_name,
-        source_label="Файл",
+        source_info=source_info,
+        source_value=source_url or safe_name,
+        source_label="Ссылка" if source_url else "Файл",
         engine=engine,
         model_name=model_name,
         language=language,
@@ -276,7 +286,8 @@ def transcribe_local_file(
         custom_terms=selected_custom_terms,
         diarize_speakers=diarize_speakers,
         speaker_count=speaker_count,
-        timestamp_offset=0.0,
+        timestamp_offset=timestamp_offset,
+        inference_queue_timeout=inference_queue_timeout,
     )
 
 
@@ -328,6 +339,7 @@ def _save_subtitle_outputs(
     progress_callback: ProgressCallback,
     selected_range: tuple[float, float] | None,
     *,
+    cancel_event: Event,
     speakers_enabled: bool = False,
 ) -> list[Path]:
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -354,21 +366,15 @@ def _save_subtitle_outputs(
         created_at=datetime.now().astimezone(),
         source_label="Ссылка",
     )
-    files = _save_outputs(
-        output_directory,
-        metadata,
-        segments,
-        blocks,
-        formats,
-        include_timestamps,
-    )
     message = (
         "Транскрибация из субтитров со спикерами сохранена"
         if speakers_enabled
         else "Транскрибация из субтитров сохранена"
     )
-    progress_callback("completed", 100, message, None)
-    return files
+    return _save_outputs(
+        output_directory, metadata, segments, blocks, formats, include_timestamps,
+        cancel_event=cancel_event, progress_callback=progress_callback, completed_message=message,
+    )
 
 
 def _technical_glossary(
@@ -377,9 +383,12 @@ def _technical_glossary(
     text: str = "",
     custom_terms: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
+    context = dict(source_info)
+    if "recognition_title" in context:
+        context["title"] = context.pop("recognition_title")
     try:
         selected = select_relevant_terms(
-            metadata=source_info,
+            metadata=context,
             text=text,
             custom_terms=custom_terms,
             limit=80,
@@ -390,7 +399,7 @@ def _technical_glossary(
 
     result: list[str] = []
     seen: set[str] = set()
-    for value in (*selected, *extract_glossary(source_info)):
+    for value in (*selected, *extract_glossary(context)):
         term = str(value).strip()
         key = term.casefold()
         if term and key not in seen:
@@ -419,7 +428,9 @@ def _validate_engine(engine: str, language: str) -> str:
 def _acquire_inference_slot(
     progress_callback: ProgressCallback,
     cancel_event: Event,
+    *, timeout_seconds: float | None = None,
 ) -> None:
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     acquired = _INFERENCE_LOCK.acquire(blocking=False)
     if not acquired:
         progress_callback(
@@ -430,7 +441,33 @@ def _acquire_inference_slot(
         )
         while not acquired:
             _raise_if_cancelled(cancel_event)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TranscriptionError("Время ожидания модели истекло. Готовые медиа сохранены; повторите обработку после завершения другой задачи")
             acquired = _INFERENCE_LOCK.acquire(timeout=0.25)
+
+
+def detect_instagram_language(source_path: Path, progress_callback: ProgressCallback, cancel_event: Event) -> dict:
+    """Та же блокировка моделей. Неподтверждённая речь дальше идёт в Whisper auto."""
+    from app.services.instagram_details import now_iso
+    _acquire_inference_slot(progress_callback, cancel_event, timeout_seconds=600)
+    try:
+        progress_callback("detecting_language", None, "Подготавливаем локальное определение языка", None)
+        model, _, _ = _load_model("tiny")
+        if not callable(getattr(model, "detect_language", None)):
+            return {"confirmed": False, "source": "Whisper tiny", "reason": "Отдельная детекция не поддерживается", "observed_at": now_iso()}
+        waveform = _decode_source_audio(source_path, progress_callback, cancel_event)
+        language, confidence, _ = model.detect_language(audio=waveform, vad_filter=True,
+                                                       language_detection_segments=3, language_detection_threshold=0.8)
+        _raise_if_cancelled(cancel_event)
+        return {"language": language, "confidence": float(confidence), "confirmed": float(confidence) >= 0.8,
+                "source": "Локальный Whisper tiny", "observed_at": now_iso()}
+    except DownloadCancelled:
+        raise
+    except Exception:
+        logger.exception("Отдельное определение языка не удалось; будет использован Whisper auto")
+        return {"confirmed": False, "source": "Whisper tiny", "reason": "Язык не подтверждён", "observed_at": now_iso()}
+    finally:
+        _INFERENCE_LOCK.release()
 
 
 def _shift_segment_timestamps(
@@ -519,10 +556,14 @@ def _transcribe_source(
     diarize_speakers: bool = False,
     speaker_count: int | None = None,
     timestamp_offset: float = 0.0,
+    inference_queue_timeout: float | None = None,
 ) -> list[Path]:
     engine = _validate_engine(engine, language)
     _raise_if_cancelled(cancel_event)
-    _acquire_inference_slot(progress_callback, cancel_event)
+    if inference_queue_timeout is None:
+        _acquire_inference_slot(progress_callback, cancel_event)
+    else:
+        _acquire_inference_slot(progress_callback, cancel_event, timeout_seconds=inference_queue_timeout)
 
     try:
         return _transcribe_source_with_slot(
@@ -646,7 +687,7 @@ def _transcribe_source_with_slot(
     blocks = build_blocks(segments, paragraphize=paragraphize)
     final_duration = duration or max((segment.end for segment in segments), default=0)
 
-    progress_callback("saving", None, "Создаём файлы транскрибации", None)
+    progress_callback("saving", None, "Создаём файлы транскрибации", {"detected_language": detected_language})
     metadata = TranscriptMetadata(
         title=str(source_info.get("title") or "Видео без названия"),
         source_url=source_value,
@@ -656,17 +697,12 @@ def _transcribe_source_with_slot(
         model=model_label,
         created_at=datetime.now().astimezone(),
         source_label=source_label,
+        external_source_material=canonical_instagram_url(source_value) is not None,
     )
-    files = _save_outputs(
-        output_directory,
-        metadata,
-        segments,
-        blocks,
-        formats,
-        include_timestamps,
+    return _save_outputs(
+        output_directory, metadata, segments, blocks, formats, include_timestamps,
+        cancel_event=cancel_event, progress_callback=progress_callback,
     )
-    progress_callback("completed", 100, "Транскрибация сохранена", None)
-    return files
 
 
 def _recognize_with_whisper(
@@ -966,11 +1002,7 @@ def _download_audio(
     if selected_range is not None:
         info = dict(info)
         info["duration"] = selected_range[1] - selected_range[0]
-    candidates = [
-        path
-        for path in work_directory.glob("source.*")
-        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
-    ]
+    candidates = finished_downloads(work_directory / "source")
     if not candidates:
         raise TranscriptionError("Аудиодорожка скачалась, но временный файл не найден")
     return max(candidates, key=lambda path: path.stat().st_mtime), info
@@ -1012,11 +1044,7 @@ def _download_full_audio_then_trim(
             raise DownloadCancelled("Операция отменена") from exc
         raise TranscriptionError("Не удалось подготовить аудио для транскрибации") from exc
 
-    full_candidates = [
-        path
-        for path in work_directory.glob("full-audio.*")
-        if path.is_file() and not path.name.endswith((".part", ".ytdl"))
-    ]
+    full_candidates = finished_downloads(work_directory / "full-audio")
     if not full_candidates:
         raise TranscriptionError("Аудиодорожка скачалась, но временный файл не найден")
     full_path = max(full_candidates, key=lambda path: path.stat().st_mtime)
@@ -1168,21 +1196,36 @@ def _save_outputs(
     blocks,
     formats: tuple[str, ...],
     include_timestamps: bool,
+    *,
+    cancel_event: Event,
+    progress_callback: ProgressCallback,
+    completed_message: str = "Транскрибация сохранена",
 ) -> list[Path]:
     title = sanitize_filename(f"{metadata.title} - транскрибация", fallback="транскрибация")
-    stem = unique_output_stem(output_directory, title, tuple(f".{item}" for item in formats))
     builders = {
         "md": lambda: build_markdown(metadata, blocks, include_timestamps=include_timestamps),
         "txt": lambda: build_text(blocks, include_timestamps=include_timestamps),
         "srt": lambda: build_srt(segments),
         "vtt": lambda: build_vtt(segments),
     }
-    result = []
-    for extension in formats:
-        path = stem.with_suffix(f".{extension}")
-        path.write_text(builders[extension](), encoding="utf-8")
-        result.append(path.resolve())
-    return result
+    try:
+        with tempfile.TemporaryDirectory(dir=output_directory, prefix=".transcript-") as staging:
+            sources = {}
+            for extension in formats:
+                _raise_if_cancelled(cancel_event)
+                path = Path(staging) / f"text.{extension}"
+                path.write_text(builders[extension](), encoding="utf-8")
+                sources[path.suffix] = path
+            _raise_if_cancelled(cancel_event)
+            with publish_outputs(output_directory, title, sources) as files:
+                _raise_if_cancelled(cancel_event)
+                progress_callback("completed", 100, completed_message, None)
+                _raise_if_cancelled(cancel_event)
+                return files
+    except OSError as exc:
+        raise TranscriptionError(
+            "Не удалось сохранить транскрибацию. Проверьте свободное место и доступ к папке"
+        ) from exc
 
 
 def _raise_if_cancelled(cancel_event: Event) -> None:

@@ -17,6 +17,7 @@ __pycache__/
 # Редакторы и операционная система
 /.idea/
 /.vscode/
+/.obsidian/
 .DS_Store
 Thumbs.db
 Desktop.ini
@@ -40,6 +41,8 @@ Desktop.ini
 *.pid
 
 # Локальные данные приложения
+/work/
+/links.txt
 /downloads/*
 !/downloads/.gitkeep
 /models/*

@@ -1,15 +1,47 @@
 import shutil
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import APP_VERSION
 from app.main import app
 from app.models.schemas import VideoInfoResponse, VideoQuality
+from app.services.extension_downloader import MediaDnsError
 from app.services.playlist_analyzer import QueueAnalysis, QueueAnalysisError, QueueItem
 from app.services.task_manager import TaskRecord
 
 
 client = TestClient(app)
+
+
+def test_stream_resume_requires_extension_marker(monkeypatch) -> None:
+    def unexpected(task_id):
+        raise AssertionError("Запрос без маркера не должен продолжать задачу")
+    monkeypatch.setattr("app.api.extension.task_manager.resume_extension_download", unexpected)
+    assert client.post("/api/extension/download/test-task/resume").status_code == 403
+
+
+def test_stream_resume_uses_existing_task_and_exposes_saved_progress(monkeypatch) -> None:
+    task = TaskRecord(task_id="resume-task", status="failed", stage="error", can_resume=True,
+                      downloaded_bytes=4_100_000_000, total_bytes=4_500_000_000, progress=91)
+    monkeypatch.setattr("app.api.tasks.task_manager.get", lambda _: task)
+    response = client.get("/api/tasks/resume-task")
+    assert response.json()["can_resume"] is True
+    assert response.json()["downloaded_bytes"] == 4_100_000_000
+    monkeypatch.setattr("app.api.extension.task_manager.resume_extension_download", lambda _: task)
+    resumed = client.post("/api/extension/download/resume-task/resume", headers={"X-StreamDock-Extension": "1"})
+    assert resumed.status_code == 202
+    assert resumed.json()["task_id"] == "resume-task"
+
+
+@pytest.mark.parametrize("error, status", [(KeyError("missing"), 404), (ValueError("Нельзя продолжить"), 409)])
+def test_stream_resume_returns_actionable_errors(monkeypatch, error, status) -> None:
+    def fail(task_id):
+        raise error
+    monkeypatch.setattr("app.api.extension.task_manager.resume_extension_download", fail)
+    response = client.post("/api/extension/download/missing/resume", headers={"X-StreamDock-Extension": "1"})
+    assert response.status_code == status
+    assert isinstance(response.json()["detail"], str)
 
 
 def test_health() -> None:
@@ -234,6 +266,42 @@ def test_extension_download_accepts_legacy_marker(monkeypatch) -> None:
 
     assert response.status_code == 202
     assert response.json() == {"task_id": "legacy-extension-task"}
+
+
+def test_extension_rejects_audio_only_before_creating_a_task() -> None:
+    response = client.post(
+        "/api/extension/download",
+        headers={"X-StreamDock-Extension": "1"},
+        json={"stream_url": "https://media.example.com/audio.m4a", "stream_kind": "audio"},
+    )
+
+    assert response.status_code == 422
+    assert "видео со звуком" in response.json()["detail"]
+
+
+def test_extension_dns_failure_reports_retry_or_recovers_accepted_request(monkeypatch) -> None:
+    def unavailable(_url):
+        raise MediaDnsError("media.example.com")
+
+    monkeypatch.setattr("app.api.extension.validate_public_media_url", unavailable)
+    def submit():
+        return client.post("/api/extension/download", headers={"X-StreamDock-Extension": "1"},
+                           json={"stream_url": "https://media.example.com/video.mp4",
+                                 "client_request_id": "request-lost-reply"})
+
+    response = submit()
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "media_dns_unavailable"
+
+    def accepted(request_id, *, stream_url):
+        assert request_id == "request-lost-reply"
+        assert stream_url == "https://media.example.com/video.mp4"
+        return TaskRecord(task_id="already-accepted")
+
+    monkeypatch.setattr("app.api.extension.task_manager.get_extension_request_task", accepted)
+    response = submit()
+    assert response.status_code == 202
+    assert response.json() == {"task_id": "already-accepted"}
 
 
 def test_create_file_transcription_streams_to_managed_temporary_file(monkeypatch) -> None:
@@ -562,6 +630,8 @@ def test_completed_markdown_transcript_can_be_read_and_saved_atomically(
         status="completed",
         stage="completed",
         files=[markdown],
+        transcript_path=markdown,
+        file_roles={markdown: "transcript"},
     )
     monkeypatch.setattr("app.api.tasks.DOWNLOADS_DIR", tmp_path)
     monkeypatch.setattr("app.api.tasks.task_manager.get", lambda _task_id: task)

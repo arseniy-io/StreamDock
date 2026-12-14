@@ -26,6 +26,16 @@ const openFolderButton = document.querySelector('#open-folder-button');
 const fileModeNotice = document.querySelector('#file-mode-notice');
 const fileModeLink = document.querySelector('#file-mode-link');
 const transcriptionEngine = document.querySelector('#transcription-engine');
+const instagramDetailsOption = document.querySelector('#instagram-details-option');
+const instagramIncludeDetails = document.querySelector('#instagram-include-details');
+const instagramDetailsError = document.querySelector('#instagram-details-error');
+try { instagramIncludeDetails.checked = localStorage.getItem('instagram-include-details') !== 'false'; } catch { /* Выбор текущего запуска доступен и без хранилища. */ }
+instagramIncludeDetails.addEventListener('change', () => {
+  try {
+    localStorage.setItem('instagram-include-details', String(instagramIncludeDetails.checked));
+    instagramDetailsError.textContent = '';
+  } catch { instagramDetailsError.textContent = 'Выбор применится к этой загрузке. Браузер не сохранил настройку для следующего запуска.'; }
+});
 const whisperModel = document.querySelector('#whisper-model');
 const whisperModelField = document.querySelector('#whisper-model-field');
 const transcriptionLanguage = document.querySelector('#transcription-language');
@@ -42,6 +52,8 @@ const localFilePicker = document.querySelector('#local-file-picker');
 const localFileTitle = document.querySelector('#local-file-title');
 const localFileDescription = document.querySelector('#local-file-description');
 const localFileStatus = document.querySelector('#local-file-status');
+const localBundleField = document.querySelector('#local-bundle-field');
+const localBundleSelect = document.querySelector('#local-bundle-select');
 const thumbnail = document.querySelector('#thumbnail');
 const localFilePreview = document.querySelector('#local-file-preview');
 const durationLabel = document.querySelector('#duration');
@@ -90,10 +102,14 @@ const SUPPORTED_LOCAL_EXTENSIONS = new Set([
   'mp3', 'm4a', 'wav', 'flac', 'ogg', 'opus', 'aac', 'wma',
 ]);
 const STAGE_LABELS = {
+  media_ready: 'Видео сохранено',
   preparing: 'Подготовка',
   downloading: 'Скачивание видео',
   downloading_audio: 'Скачивание аудио',
   preparing_audio: 'Подготовка аудио',
+  details: 'Сведения Instagram',
+  cover: 'Обложка',
+  detecting_language: 'Определение языка',
   model: 'Модель Whisper',
   transcribing: 'Транскрибация',
   gigaam_model: 'Модель GigaAM',
@@ -118,6 +134,7 @@ let selectedHeight = null;
 let selectedAudioFormat = 'mp3';
 let selectedLocalFile = null;
 let sourceMode = 'url';
+let isInstagramMedia = false;
 let activeTab = 'video';
 let currentTaskId = null;
 let currentTaskKind = null;
@@ -546,6 +563,7 @@ function renderQueueItems(data) {
 
 function renderQueueTaskCard(items, action) {
   sourceMode = 'queue';
+  configureInstagramSource(false);
   clearLocalFileSelection();
   videoCard.classList.remove('local-source');
   videoCard.classList.add('queue-source');
@@ -600,7 +618,7 @@ function resetTranscriptEditor() {
 }
 
 function prepareTranscriptEditor(taskId, files) {
-  const hasMarkdown = files.some((file) => String(file.name).toLowerCase().endsWith('.md'));
+  const hasMarkdown = files.some((file) => file.role === 'transcript' && String(file.name).toLowerCase().endsWith('.md'));
   if (!hasMarkdown) {
     resetTranscriptEditor();
     return;
@@ -689,6 +707,7 @@ function updateActionUi() {
   submitButton.disabled = isBusy;
   clearButton.disabled = isBusy;
   localMediaInput.disabled = isBusy;
+  localBundleSelect.disabled = isBusy;
   queueToggle.disabled = isBusy;
   queueSource.disabled = isBusy;
   queueAnalyze.disabled = isBusy;
@@ -702,9 +721,10 @@ function updateActionUi() {
     button.disabled = isBusy;
   });
   transcriptionEngine.disabled = isBusy;
+  instagramIncludeDetails.disabled = isBusy;
   whisperModel.disabled = isBusy || transcriptionEngine.value !== 'whisper';
   transcriptionLanguage.disabled = isBusy || transcriptionEngine.value !== 'whisper';
-  textSource.disabled = isBusy || sourceMode === 'local';
+  textSource.disabled = isBusy || sourceMode === 'local' || isInstagramMedia;
   customTerms.disabled = isBusy;
   diarizeSpeakers.disabled = isBusy;
   speakerCount.disabled = isBusy || !diarizeSpeakers.checked;
@@ -725,10 +745,10 @@ function updateActionUi() {
     const formats = selectedTranscriptFormats();
     downloadButton.disabled = rangeInvalid || formats.length === 0 || (sourceMode === 'local' && !selectedLocalFile);
     downloadLabel.textContent = formats.length
-      ? sourceMode === 'local' ? 'Транскрибировать файл' : 'Создать транскрибацию'
+      ? sourceMode === 'local' ? 'Транскрибировать файл' : isInstagramMedia ? 'Скачать видео и текст' : 'Создать транскрибацию'
       : 'Выберите формат';
     downloadHint.textContent = formats.length
-      ? transcriptionModeHint(formats)
+      ? isInstagramMedia ? 'Видео со звуком, отдельное аудио и текст сохранятся в одной папке ролика.' : transcriptionModeHint(formats)
       : 'Нужно выбрать хотя бы один формат результата.';
     if (rangeInvalid) downloadHint.textContent = rangeError.textContent || 'Проверьте границы фрагмента.';
     return;
@@ -746,10 +766,10 @@ function updateActionUi() {
     return;
   }
   downloadButton.disabled = rangeInvalid || !selectedHeight;
-  downloadLabel.textContent = selectedHeight ? `Скачать MP4 · ${selectedHeight}p` : 'Выберите качество';
+  downloadLabel.textContent = selectedHeight ? isInstagramMedia ? 'Скачать видео со звуком' : `Скачать MP4 · ${selectedHeight}p` : 'Выберите качество';
   downloadHint.textContent = rangeInvalid
     ? rangeError.textContent || 'Проверьте границы фрагмента.'
-    : 'Готовый MP4 скачивается напрямую, а раздельные дорожки объединяются через FFmpeg.';
+    : isInstagramMedia ? 'Видео со звуком сохранится в отдельной папке этого ролика.' : 'Готовый MP4 скачивается напрямую, а раздельные дорожки объединяются через FFmpeg.';
 }
 
 function resetProgressUi() {
@@ -780,9 +800,18 @@ function resetTaskUi() {
   updateActionUi();
 }
 
+function configureInstagramSource(enabled) {
+  isInstagramMedia = enabled;
+  instagramDetailsOption.classList.toggle('hidden', !enabled);
+  videoCard.classList.toggle('instagram-source', enabled);
+  document.querySelector('#video-tab .tab-label').textContent = enabled ? 'Видео со звуком' : 'Видео';
+  document.querySelector('#transcript-tab .tab-label').textContent = enabled ? 'Видео и текст' : 'Текст';
+}
+
 function activateTab(tabName, moveFocus = false) {
   if (isOperationBusy()) return;
   if (sourceMode === 'local' && tabName !== 'transcript') tabName = 'transcript';
+  if (isInstagramMedia && tabName === 'audio') tabName = 'video';
   activeTab = tabName;
   tabButtons.forEach((button) => {
     const isActive = button.dataset.tab === tabName;
@@ -806,14 +835,17 @@ function clearLocalFileSelection() {
 
 function renderVideo(data) {
   sourceMode = 'url';
+  configureInstagramSource(data.source_name === 'Instagram');
   clearLocalFileSelection();
   videoCard.classList.remove('local-source');
   videoCard.classList.remove('queue-source');
-  textSourceField.classList.remove('hidden');
+  textSourceField.classList.toggle('hidden', isInstagramMedia);
   renderSubtitleAvailability(data.subtitles);
   mediaStateLabel.textContent = 'Медиа найдено';
   resultHeading.textContent = 'Доступные форматы';
-  resultDescription.textContent = 'Выберите видео, аудио или транскрибацию.';
+  resultDescription.textContent = isInstagramMedia
+    ? 'Скачайте видео со звуком или видео вместе с аудио и транскрибацией.'
+    : 'Выберите видео, аудио или транскрибацию.';
   thumbnail.src = data.thumbnail || '';
   thumbnail.hidden = !data.thumbnail;
   localFilePreview.classList.add('hidden');
@@ -863,7 +895,10 @@ function renderVideo(data) {
 
 function renderLocalFile(file) {
   sourceMode = 'local';
+  configureInstagramSource(false);
   selectedLocalFile = file;
+  localBundleField.classList.add('hidden');
+  localBundleSelect.replaceChildren();
   selectedHeight = null;
   localFilePicker.classList.add('has-file');
   localFileTitle.textContent = file.name;
@@ -918,6 +953,13 @@ function showProgress(stage, progress, message, detail = '') {
   taskStage.textContent = STAGE_LABELS[baseStage] || 'Выполняется';
   taskMessage.textContent = message;
   taskDetail.textContent = detail;
+  if (baseStage === 'error' || baseStage === 'cancelled') {
+    progressTrack.classList.remove('indeterminate');
+    taskPercent.textContent = baseStage === 'cancelled' ? 'Отменено' : 'Не завершено';
+    progressBar.style.width = '0%';
+    progressTrack.removeAttribute('aria-valuenow');
+    return;
+  }
   progressTrack.classList.toggle('indeterminate', numericProgress === null);
   if (numericProgress === null) {
     taskPercent.textContent = 'Выполняется';
@@ -930,8 +972,51 @@ function showProgress(stage, progress, message, detail = '') {
   }
 }
 
+function renderTaskFiles(files, itemErrors = []) {
+  const fileRows = files.map((file) => {
+    const row = document.createElement('div');
+    row.className = 'result-file';
+    const name = document.createElement('span');
+    name.className = 'result-file-name';
+    name.textContent = file.name;
+    name.title = file.name;
+    const size = document.createElement('span');
+    size.className = 'result-file-size';
+    size.textContent = formatBytes(file.size) || '';
+    const link = document.createElement('a');
+    link.className = 'file-link';
+    link.href = file.download_url;
+    link.setAttribute('download', file.name);
+    link.textContent = file.name.toLowerCase().endsWith('.md') ? 'Скачать Markdown' : `Скачать ${file.name.split('.').pop().toUpperCase()}`;
+    row.append(name, size, link);
+    return row;
+  });
+  const errorRows = itemErrors.map((item) => {
+    const row = document.createElement('div');
+    row.className = 'result-file is-error';
+    const name = document.createElement('span');
+    name.className = 'result-file-name';
+    name.textContent = `Не удалось: ${item.title || 'материал'}`;
+    const message = document.createElement('span');
+    message.className = 'result-file-error';
+    message.textContent = item.message || 'Неизвестная ошибка';
+    row.append(name, message);
+    return row;
+  });
+  resultFiles.replaceChildren(...fileRows, ...errorRows);
+  downloadResult.classList.remove('hidden');
+}
+
 function renderTask(task) {
   showProgress(task.stage, task.progress, task.error || task.message, taskProgressDetail(task));
+  if (task.media_ready && !['completed', 'failed', 'cancelled'].includes(task.status)) {
+    resultTaskId = task.task_id;
+    resultTitle.textContent = 'Видео сохранено';
+    resultSummary.textContent = task.folder_name
+      ? `Текст создаётся из локального файла в папке «${task.folder_name}»`
+      : 'Текст создаётся из сохранённого файла';
+    renderTaskFiles((task.files || []).filter(file => file.role === 'video'));
+  }
 
   if (task.status === 'completed') {
     if (pollTimeout) clearTimeout(pollTimeout);
@@ -951,47 +1036,21 @@ function renderTask(task) {
       : isTranscriptionKind(finishedKind)
         ? 'Создать ещё одну транскрибацию'
         : finishedKind === 'audio' ? 'Скачать аудио ещё раз' : 'Скачать ещё раз';
-    downloadHint.textContent = 'Готовые файлы сохранены в папке downloads.';
+    downloadHint.textContent = task.folder_name
+      ? `Файлы сохранены в папке «${task.folder_name}». Её можно переносить целиком.`
+      : 'Готовые файлы сохранены в папке downloads.';
     if (files.length || itemErrors.length) {
       resultTitle.textContent = finishedKind === 'queue'
         ? 'Очередь обработана'
         : isTranscriptionKind(finishedKind)
-          ? 'Транскрибация готова'
+          ? task.folder_name ? 'Видео и транскрибация готовы' : 'Транскрибация готова'
           : finishedKind === 'audio' ? 'Аудио готово' : 'Видео готово';
-      const summaryParts = [`${files.length} ${files.length === 1 ? 'файл' : 'файлов'}`];
+      const summaryParts = [`Файлов: ${files.length}`];
+      if (task.folder_name) summaryParts.push(task.folder_name);
       if (itemErrors.length) summaryParts.push(`${itemErrors.length} с ошибкой`);
+      if (task.include_details && task.details_status !== 'available') summaryParts.push('Часть сведений Instagram недоступна');
       resultSummary.textContent = summaryParts.join(' · ');
-      const fileRows = files.map((file) => {
-        const row = document.createElement('div');
-        row.className = 'result-file';
-        const name = document.createElement('span');
-        name.className = 'result-file-name';
-        name.textContent = file.name;
-        name.title = file.name;
-        const size = document.createElement('span');
-        size.className = 'result-file-size';
-        size.textContent = formatBytes(file.size) || '';
-        const link = document.createElement('a');
-        link.className = 'file-link';
-        link.href = file.download_url;
-        link.setAttribute('download', file.name);
-        link.textContent = file.name.toLowerCase().endsWith('.md') ? 'Скачать Markdown' : `Скачать ${file.name.split('.').pop().toUpperCase()}`;
-        row.append(name, size, link);
-        return row;
-      });
-      const errorRows = itemErrors.map((item) => {
-        const row = document.createElement('div');
-        row.className = 'result-file is-error';
-        const name = document.createElement('span');
-        name.className = 'result-file-name';
-        name.textContent = `Не удалось: ${item.title || 'материал'}`;
-        const message = document.createElement('span');
-        message.className = 'result-file-error';
-        message.textContent = item.message || 'Неизвестная ошибка';
-        row.append(name, message);
-        return row;
-      });
-      resultFiles.replaceChildren(...fileRows, ...errorRows);
+      renderTaskFiles(files, itemErrors);
       prepareTranscriptEditor(task.task_id, files);
       downloadResult.classList.remove('hidden');
     }
@@ -1013,6 +1072,12 @@ function renderTask(task) {
       ? 'Начать заново'
       : activeTab === 'transcript' ? 'Повторить транскрибацию' : 'Повторить скачивание';
     downloadHint.textContent = task.error || task.message;
+    if (task.files?.length) {
+      resultTaskId = task.task_id;
+      resultTitle.textContent = 'Уже сохранённые файлы';
+      resultSummary.textContent = task.folder_name || 'Видео и аудио доступны';
+      renderTaskFiles(task.files);
+    }
     return true;
   }
   return false;
@@ -1055,12 +1120,13 @@ async function startDownload() {
     const response = await fetch('/api/tasks/video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(withSelectedRange({ url: urlInput.value.trim(), height: selectedHeight })),
+      body: JSON.stringify(withSelectedRange({ url: urlInput.value.trim(), height: selectedHeight,
+        include_details: isInstagramMedia && instagramIncludeDetails.checked })),
     });
     if (!response.ok) throw new Error(await readError(response));
     const task = await response.json();
     currentTaskId = task.task_id;
-    downloadLabel.textContent = `Скачиваем ${selectedHeight}p`;
+    downloadLabel.textContent = isInstagramMedia ? 'Скачиваем видео со звуком' : `Скачиваем ${selectedHeight}p`;
     await pollTask();
   } catch (error) {
     showProgress('error', null, error.message || 'Не удалось запустить скачивание');
@@ -1102,6 +1168,7 @@ function uploadLocalFile(formats) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({
       filename: selectedLocalFile.name,
+      last_modified_ms: String(selectedLocalFile.lastModified),
       engine: transcriptionEngine.value,
       model: whisperModel.value,
       language: transcriptionLanguage.value,
@@ -1113,6 +1180,7 @@ function uploadLocalFile(formats) {
       diarize_speakers: String(diarizeSpeakers.checked),
     });
     const selectedCount = selectedSpeakerCount();
+    if (localBundleSelect.value) params.set('source_bundle_id', localBundleSelect.value);
     if (selectedCount !== null) params.set('speaker_count', String(selectedCount));
     const request = new XMLHttpRequest();
     currentUploadRequest = request;
@@ -1134,7 +1202,19 @@ function uploadLocalFile(formats) {
         resolve(request.response);
         return;
       }
-      reject(new Error(request.response?.detail || 'Не удалось передать локальный файл'));
+      const detail = request.response?.detail;
+      if (request.status === 409 && Array.isArray(detail?.bundles)) {
+        localBundleSelect.replaceChildren(new Option('Выберите папку ролика', ''));
+        for (const item of detail.bundles) {
+          if (/^[a-f0-9]{32}$/.test(item.bundle_id)) localBundleSelect.append(new Option(item.folder_name, item.bundle_id));
+        }
+        localBundleField.classList.remove('hidden');
+        localBundleSelect.disabled = false;
+        localBundleSelect.setAttribute('aria-invalid', 'true');
+        setLocalFileStatus(detail.message, 'error');
+        localBundleSelect.focus();
+      }
+      reject(new Error(typeof detail === 'string' ? detail : detail?.message || 'Не удалось передать локальный файл'));
     });
     request.addEventListener('error', () => {
       currentUploadRequest = null;
@@ -1152,6 +1232,11 @@ async function startTranscription() {
   const formats = selectedTranscriptFormats();
   if (!formats.length || currentTaskId || currentUploadRequest) return;
   if (sourceMode === 'local' && !selectedLocalFile) return;
+  if (sourceMode === 'local' && !localBundleField.classList.contains('hidden') && !localBundleSelect.value) {
+    setLocalFileStatus('Выберите папку для сохранения транскрибации.', 'error');
+    localBundleSelect.focus();
+    return;
+  }
   const kind = sourceMode === 'local' ? 'transcription-file' : 'transcription';
   prepareTask(kind, sourceMode === 'local' ? 'Передаём файл...' : 'Запускаем транскрибацию...');
 
@@ -1165,10 +1250,12 @@ async function startTranscription() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(withSelectedRange({
           url: urlInput.value.trim(),
+          video_height: isInstagramMedia ? selectedHeight : null,
+          include_details: isInstagramMedia && instagramIncludeDetails.checked,
           engine: transcriptionEngine.value,
           model: whisperModel.value,
           language: transcriptionLanguage.value,
-          text_source: textSource.value,
+          text_source: isInstagramMedia ? 'speech' : textSource.value,
           custom_terms: selectedCustomTerms(),
           diarize_speakers: diarizeSpeakers.checked,
           speaker_count: selectedSpeakerCount(),
@@ -1256,6 +1343,13 @@ localMediaInput.addEventListener('change', () => {
     return;
   }
   renderLocalFile(file);
+});
+
+localBundleSelect.addEventListener('change', () => {
+  localBundleSelect.setAttribute('aria-invalid', String(!localBundleSelect.value));
+  setLocalFileStatus(localBundleSelect.value
+    ? 'Папка выбрана. Нажмите кнопку транскрибации ещё раз.'
+    : 'Выберите папку для сохранения транскрибации.');
 });
 
 downloadButton.addEventListener('click', () => {
@@ -1416,8 +1510,10 @@ tabButtons.forEach((button, index) => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || sourceMode === 'local') return;
     event.preventDefault();
     const direction = event.key === 'ArrowRight' ? 1 : -1;
-    const nextIndex = (index + direction + tabButtons.length) % tabButtons.length;
-    activateTab(tabButtons[nextIndex].dataset.tab, true);
+    const visibleTabs = tabButtons.filter(tab => !isInstagramMedia || tab.dataset.tab !== 'audio');
+    const currentIndex = visibleTabs.indexOf(button);
+    const nextIndex = (currentIndex + direction + visibleTabs.length) % visibleTabs.length;
+    activateTab(visibleTabs[nextIndex].dataset.tab, true);
   });
 });
 

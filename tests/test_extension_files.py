@@ -52,22 +52,21 @@ def test_download_start_lives_in_service_worker_and_progress_page_is_persistent(
     background = (EXTENSION_DIR / "background.js").read_text(encoding="utf-8")
     popup = (EXTENSION_DIR / "popup.js").read_text(encoding="utf-8")
     progress = (EXTENSION_DIR / "progress.js").read_text(encoding="utf-8")
+    queue = (EXTENSION_DIR / "download-queue.js").read_text(encoding="utf-8")
 
-    assert "/api/extension/download" in background
+    assert "/api/extension/download" in queue
     assert "/api/extension/download" not in popup
-    assert "progress.html?job=" in background
+    assert "OPEN_QUEUE" in background
     assert "chrome.storage.session" in background
     assert "chrome.storage.local" in background
-    assert "ENSURE_JOB_STARTED" in background
+    assert "alarms" in json.loads((EXTENSION_DIR / "manifest.json").read_text(encoding="utf-8"))["permissions"]
     assert "CANCEL_JOB" in background
     assert "CANCEL_JOB" in progress
-    assert "DELETE_JOB" in background
-    assert "DELETE_JOB" not in progress
     assert 'method: "POST"' in background
-    assert 'method: "DELETE"' in background
+    assert 'method: "DELETE"' not in background
     assert 'method: "DELETE"' not in progress
-    assert "/cancel" in background
-    assert "/api/tasks/" in progress
+    assert "/cancel" in queue
+    assert "/api/tasks/" in queue
 
 
 def test_native_host_installer_matches_manifest_extension_id() -> None:
@@ -108,3 +107,59 @@ def test_download_click_opens_persistent_progress_page() -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "background download flow ok" in result.stdout
+
+
+def test_progress_page_resumes_same_task_and_keeps_saved_progress() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "stream_resume_progress_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "stream resume progress flow ok" in result.stdout
+
+
+def test_extension_keeps_ten_mixed_downloads_in_order_without_progress_tabs() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "extension_queue_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mixed queue: ten jobs" in result.stdout
+
+
+def test_extension_recovers_requests_and_telegram_without_stale_sources() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "extension_recovery_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_telegram_discovery_and_range_transfer() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "telegram_extension_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_four_instagram_tabs_have_two_variants_and_isolated_downloads() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "instagram_extension_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_youtube_watch_and_shorts_download_without_captured_streams() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js не установлен")
+    result = subprocess.run([node, str(PROJECT_ROOT / "tests" / "youtube_extension_harness.js")],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr

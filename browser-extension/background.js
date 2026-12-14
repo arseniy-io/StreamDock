@@ -1,5 +1,8 @@
+importScripts("media-candidates.js", "telegram-transfer.js", "download-queue.js");
+
 const STORAGE_PREFIX = "media-tab-";
 const MAX_CANDIDATES = 24;
+const MAX_MANIFEST_CHECKS = 3;
 const MAX_HEADER_LENGTH = 16_384;
 const APP_URL = "http://127.0.0.1:8765";
 const NATIVE_HOST_NAME = "com.streamdock.launcher";
@@ -9,26 +12,31 @@ const JOBS_KEY = "downloadJobs";
 const CURRENT_JOB_KEY = "currentDownloadJobId";
 const JOB_SECRET_PREFIX = "download-secret-";
 const CANCELLED_JOB_PREFIX = "cancelled-job-";
-const MAX_JOBS = 10;
-const CANCEL_POLL_INTERVAL_MS = 350;
-const CANCEL_MAX_WAIT_MS = 30_000;
+const MAX_FINISHED_JOBS = 10;
 const pendingHeaders = new Map();
+const youtubeSessionRequests = new Map();
+const tabGenerations = new Map();
+let navigationGeneration = 0;
+const INSTAGRAM_HEADERS_PREFIX = "instagram-headers-tab-";
 const candidateWriteQueues = new Map();
+const pendingManifestChecks = new Map();
 const pendingNativeRequests = new Map();
 const jobSubmissions = new Map();
 const jobCancellations = new Map();
 let jobsMutationQueue = Promise.resolve();
+let downloadIntake = Promise.resolve();
+let queuePageOpening = null;
+let jobPageOpening = Promise.resolve();
 let nativePort = null;
 let nativeRequestCounter = 0;
 
-const MEDIA_URL_PATTERN = /\.(m3u8|mpd|mp4|webm|m4v|mov|m4a|aac)(?:$|[?#])/i;
+const MEDIA_URL_PATTERN = /\.(m3u8|mpd|mp4|webm|m4v|mov)(?:$|[?#])/i;
 const MEDIA_CONTENT_TYPES = [
   "application/vnd.apple.mpegurl",
   "application/x-mpegurl",
+  "audio/mpegurl",
   "application/dash+xml",
-  "video/",
-  "audio/mp4",
-  "audio/aac"
+  "video/"
 ];
 const ALLOWED_REQUEST_HEADERS = new Map([
   ["authorization", "Authorization"],
@@ -36,6 +44,13 @@ const ALLOWED_REQUEST_HEADERS = new Map([
   ["origin", "Origin"],
   ["referer", "Referer"],
   ["user-agent", "User-Agent"]
+]);
+const YOUTUBE_ORIGIN = "https://www.youtube.com";
+const YOUTUBE_API_COOKIES = new Set(["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"]);
+const YOUTUBE_SESSION_COOKIES = new Set([
+  ...YOUTUBE_API_COOKIES, "LOGIN_INFO", "SID", "HSID", "SSID", "APISID", "SIDCC",
+  "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+  "__Secure-1PSIDTS", "__Secure-3PSIDTS"
 ]);
 
 function storageKey(tabId) {
@@ -68,27 +83,28 @@ function safeHost(value) {
 }
 
 function mediaKind(url, contentType = "") {
-  const value = `${url} ${contentType}`.toLowerCase();
-  if (value.includes(".m3u8") || value.includes("mpegurl")) return "hls";
-  if (value.includes(".mpd") || value.includes("dash+xml")) return "dash";
-  if (value.includes("audio/")) return "audio";
-  if (/\.(mp4|webm|m4v|mov)(?:$|[?#])/i.test(url) || value.includes("video/")) return "video";
+  const path = new URL(url).pathname.toLowerCase();
+  const type = contentType.toLowerCase();
+  if (path.endsWith(".m3u8") || type.includes("mpegurl")) return "hls";
+  if (path.endsWith(".mpd") || type.includes("dash+xml")) return "dash";
+  if (type.startsWith("audio/") || /\.(m4a|aac|mp3|oga|wav|flac|opus)$/.test(path)) return "audio";
+  if (/\.(mp4|webm|m4v|mov)$/.test(path) || type.startsWith("video/")) return "video";
   return "unknown";
 }
 
 function candidatePriority(candidate) {
+  if (candidate.source === "instagram" && instagramReel(candidate.url)) return 2000;
+  const verified = hasAudioVideo(candidate) ? 1100 : 0;
   try {
     const path = new URL(candidate.url).pathname.toLowerCase();
-    if (path.endsWith("/master.m3u8") || path.endsWith("/master.mpd")) return 1000;
-    if (path.endsWith("/manifest.mpd")) return 900;
-    if (path.endsWith(".m3u8")) return 500;
-    if (path.endsWith(".mpd")) return 450;
-    if (/\.(mp4|webm|m4v|mov)$/.test(path)) return 200;
-    if (/\.(m4a|aac)$/.test(path)) return 100;
+    if (path.endsWith("/master.m3u8") || path.endsWith("/master.mpd")) return verified + 1000;
+    if (path.endsWith("/manifest.mpd")) return verified + 900;
+    if (candidate.kind === "hls") return verified + 500;
+    if (candidate.kind === "dash") return verified + 450;
   } catch {
     return 0;
   }
-  return 0;
+  return verified;
 }
 
 function filterRequestHeaders(requestHeaders = []) {
@@ -108,6 +124,63 @@ function filterRequestHeaders(requestHeaders = []) {
 function sanitizeStoredHeaders(headers = {}) {
   const requestHeaders = Object.entries(headers).map(([name, value]) => ({ name, value }));
   return filterRequestHeaders(requestHeaders);
+}
+
+function youtubeSessionHeader(rawHeader) {
+  if (!rawHeader || rawHeader.length > MAX_HEADER_LENGTH) return null;
+  const cookies = new Map();
+  for (const part of rawHeader.split(";")) {
+    const cookie = part.trim();
+    const equals = cookie.indexOf("=");
+    const name = cookie.slice(0, equals);
+    if (equals > 0 && equals < cookie.length - 1 && YOUTUBE_SESSION_COOKIES.has(name)) cookies.set(name, cookie);
+  }
+  if (!cookies.has("LOGIN_INFO") || ![...YOUTUBE_API_COOKIES].some(name => cookies.has(name))) return null;
+  const sessionHeader = [...cookies.values()].join("; ");
+  return sessionHeader.length <= 8192 ? sessionHeader : null;
+}
+
+// Chrome runs this only in the selected tab. No login data enters the injected script.
+async function requestYouTubeWatchPage(videoUrl) {
+  const current = new URL(location.href);
+  const target = new URL(videoUrl);
+  const id = /^\/watch\/?$/.test(current.pathname) ? current.searchParams.get("v")
+    : current.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{11})\/?$/)?.[1];
+  if (current.origin !== "https://www.youtube.com" || current.origin !== target.origin ||
+      !id || id !== target.searchParams.get("v")) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(target.href, {
+      credentials: "same-origin", cache: "no-store", redirect: "error", signal: controller.signal
+    });
+    await response.body?.cancel().catch(() => {});
+    return response.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readYouTubeSession(tabId, videoUrl) {
+  if (!Number.isInteger(tabId) || !chrome.scripting || youtubeVideoUrl(videoUrl) !== videoUrl) return null;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab?.url?.startsWith(`${YOUTUBE_ORIGIN}/`) || youtubeVideoUrl(tab.url) !== videoUrl) return null;
+  const request = { videoUrl, sessionHeader: null };
+  youtubeSessionRequests.set(tabId, request);
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] }, world: "MAIN", func: requestYouTubeWatchPage, args: [videoUrl]
+    });
+    const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+    return frame?.result && currentTab?.url?.startsWith(`${YOUTUBE_ORIGIN}/`) && youtubeVideoUrl(currentTab.url) === videoUrl
+      ? request.sessionHeader : null;
+  } catch {
+    return null;
+  } finally {
+    if (youtubeSessionRequests.get(tabId) === request) youtubeSessionRequests.delete(tabId);
+  }
 }
 
 function safeText(value, fallback = "", maxLength = 300) {
@@ -131,11 +204,11 @@ async function configureStorageAccess() {
 void configureStorageAccess();
 chrome.runtime.onInstalled.addListener(() => {
   void configureStorageAccess();
-  void resumePendingCancellations();
+  wakeDownloadQueue();
 });
 chrome.runtime.onStartup.addListener(() => {
   void configureStorageAccess();
-  void resumePendingCancellations();
+  wakeDownloadQueue();
 });
 
 async function readJobs() {
@@ -157,19 +230,21 @@ function queueJobMutation(mutation) {
 }
 
 async function persistJobs(jobs, requestedCurrentJobId = null) {
-  const ordered = Object.values(jobs).sort((left, right) => (right.createdAt || 0) - (left.createdAt || 0));
-  const kept = ordered.slice(0, MAX_JOBS);
+  const entries = Object.values(jobs);
+  const finished = entries.filter(isFinishedJob)
+    .sort((left, right) => (right.updatedAt || right.createdAt || 0) - (left.updatedAt || left.createdAt || 0));
+  const kept = [...entries.filter((job) => !isFinishedJob(job)), ...finished.slice(0, MAX_FINISHED_JOBS)];
   const keptIds = new Set(kept.map((item) => item.id));
   const removedIds = Object.keys(jobs).filter((jobId) => !keptIds.has(jobId));
   const trimmedJobs = Object.fromEntries(kept.map((item) => [item.id, item]));
   const nextCurrentJobId = requestedCurrentJobId && trimmedJobs[requestedCurrentJobId]
     ? requestedCurrentJobId
-    : kept[0]?.id || null;
+    : nextDownloadJob(kept)?.id || finished[0]?.id || null;
 
-  await chrome.storage.local.set({ [JOBS_KEY]: trimmedJobs });
   if (nextCurrentJobId) {
-    await chrome.storage.local.set({ [CURRENT_JOB_KEY]: nextCurrentJobId });
+    await chrome.storage.local.set({ [JOBS_KEY]: trimmedJobs, [CURRENT_JOB_KEY]: nextCurrentJobId });
   } else {
+    await chrome.storage.local.set({ [JOBS_KEY]: trimmedJobs });
     await chrome.storage.local.remove(CURRENT_JOB_KEY);
   }
   if (removedIds.length > 0) {
@@ -181,26 +256,31 @@ async function persistJobs(jobs, requestedCurrentJobId = null) {
 async function writeJob(job, { makeCurrent = true } = {}) {
   return queueJobMutation(async () => {
     const { jobs, currentJobId } = await readJobs();
-    jobs[job.id] = job;
+    jobs[job.id] = { ...job, queuedAt: nextQueuedAt(jobs) };
     const saved = await persistJobs(jobs, makeCurrent ? job.id : currentJobId);
     await chrome.storage.session.remove(cancelledJobKey(job.id));
     return saved.jobs[job.id] || null;
   });
 }
 
-async function updateJob(jobId, patch) {
+async function updateJob(jobId, patch, { finishCancellation = false } = {}) {
   return queueJobMutation(async () => {
     const { jobs, currentJobId } = await readJobs();
     const current = jobs[jobId];
     if (!current) return null;
     let safePatch = patch;
-    if (current.stage === "cancelling" && patch.stage !== "cancelling") {
-      safePatch = !current.taskId && typeof patch.taskId === "string" && patch.taskId
+    const cancelling = current.stage === "cancelling";
+    const cancellationFinished = current.stage === "cancel_failed" || current.status === "cancelled";
+    if (!finishCancellation && (cancellationFinished || (cancelling && patch.stage !== "cancelling"))) {
+      safePatch = cancelling && !current.taskId && typeof patch.taskId === "string" && patch.taskId
         ? { taskId: patch.taskId }
         : {};
     }
-    if (Object.keys(safePatch).length === 0) return current;
-    const updated = { ...current, ...safePatch, id: jobId, updatedAt: Date.now() };
+    if (Object.entries(safePatch).every(([key, value]) =>
+      current[key] === value || (value && typeof value === "object" &&
+        JSON.stringify(current[key]) === JSON.stringify(value))
+    )) return current;
+    const updated = { ...current, ...safePatch, id: jobId, updatedAt: Math.max(Date.now(), (current.updatedAt || 0) + 1) };
     jobs[jobId] = updated;
     const saved = await persistJobs(jobs, currentJobId);
     return saved.jobs[jobId] || null;
@@ -212,22 +292,24 @@ async function getJob(jobId) {
   return jobs[jobId] || null;
 }
 
-async function deleteJob(jobId, { markCancelled = false } = {}) {
+function forgetQueueJobs(removed, waiting = []) {
   return queueJobMutation(async () => {
     const { jobs, currentJobId } = await readJobs();
-    delete jobs[jobId];
-    await persistJobs(jobs, currentJobId === jobId ? null : currentJobId);
-    await chrome.storage.session.remove(jobSecretKey(jobId));
-    if (markCancelled) {
-      await chrome.storage.session.set({ [cancelledJobKey(jobId)]: Date.now() });
+    for (const id of waiting) {
+      const job = jobs[id];
+      if (job?.stage === "queued" && !job.taskId && !job.submissionAttempted && !jobSubmissions.has(id)) {
+        removed.add(id);
+      }
     }
-    return { ok: true, removed: true, cancelled: markCancelled };
+    const localIds = [...removed].filter((id) => jobs[id]);
+    if (!localIds.length) return;
+    for (const id of localIds) {
+      stopTelegramTransfer(id);
+      delete jobs[id];
+    }
+    await persistJobs(jobs, currentJobId);
+    await chrome.storage.session.remove(localIds.flatMap((id) => [jobSecretKey(id), cancelledJobKey(id)]));
   });
-}
-
-async function currentJob() {
-  const { jobs, currentJobId } = await readJobs();
-  return currentJobId ? jobs[currentJobId] || null : null;
 }
 
 function wait(delayMs) {
@@ -239,153 +321,74 @@ async function isCancelledJob(jobId) {
   return Boolean(stored[cancelledJobKey(jobId)]);
 }
 
-async function markCancellationPending(jobId, message, error = null) {
-  return updateJob(jobId, {
-    status: "running",
-    stage: "cancelling",
+async function finishJobCancellation(jobId, message) {
+  const job = await updateJob(jobId, {
+    status: "cancelled",
+    stage: "cancelled",
     progress: null,
     message,
-    error
-  });
+    error: null,
+    cancellationSent: false, canResume: false, resumeRequested: false,
+    retryAt: null, connectionLost: false, connectionAttempts: 0,
+    mediaReady: false, files: [], fileCount: 0, fileName: null, folderName: null, bundleId: null,
+    downloadedBytes: null, totalBytes: null, speedBytesPerSecond: null, etaSeconds: null
+  }, { finishCancellation: true });
+  await chrome.storage.session.remove(jobSecretKey(jobId));
+  return { ok: true, cancelled: true, job };
+}
+
+async function storeCancellationFailure(jobId, error) {
+  const job = await updateJob(jobId, {
+    status: "failed", stage: "cancel_failed", message: "Отмена не завершена", canResume: false,
+    error: safeText(error, "StreamDock не подтвердил удаление файлов. Повторите отмену.", 300),
+    retryAt: null, connectionLost: false, cancellationSent: false
+  }, { finishCancellation: true });
+  await chrome.storage.session.remove(jobSecretKey(jobId));
+  return job;
 }
 
 async function performJobCancellation(jobId) {
   let job = await getJob(jobId);
   if (!job) {
-    return { ok: true, removed: true, cancelled: await isCancelledJob(jobId), job: null };
+    const shared = (await getQueueResponse()).jobs[jobId];
+    if (!shared?.shared) return { ok: true, cancelled: await isCancelledJob(jobId), job: null };
+    const receipt = await requestReceipt(jobId, { cancel: true });
+    return { ok: Boolean(receipt), cancelled: receipt?.state === "cancelled", job: (await getQueueResponse()).jobs[jobId] };
+  }
+  if (job.status === "cancelled") return { ok: true, cancelled: true, job };
+  if (job.stage !== "cancelling") {
+    job = await updateJob(jobId, {
+      status: "running", stage: "cancelling", progress: null, canResume: false, resumeRequested: false,
+      message: "Останавливаем загрузку и удаляем файлы", error: null, cancellationSent: false,
+      retryAt: null, connectionLost: false, connectionAttempts: 0
+    }, { finishCancellation: true });
+    if (!job) return { ok: true, cancelled: false, job: null };
   }
 
-  job = await markCancellationPending(
-    jobId,
-    "Останавливаем загрузку и удаляем временные файлы..."
-  );
-  if (!job?.taskId) {
-    const stored = await chrome.storage.session.get(jobSecretKey(jobId));
-    const secret = stored[jobSecretKey(jobId)];
-    if (secret) {
-      try {
-        const recoveryResponse = await fetch(`${APP_URL}/api/extension/download`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-StreamDock-Extension": "1"
-          },
-          body: JSON.stringify(secret)
-        });
-        const recoveryData = await recoveryResponse.json().catch(() => ({}));
-        const recoveredTaskId = safeText(recoveryData.task_id, "", 80);
-        if (!recoveryResponse.ok || !recoveredTaskId) {
-          const pending = await markCancellationPending(
-            jobId,
-            "Ждём подтверждения от StreamDock. Отмена продолжится автоматически.",
-            null
-          );
-          return { ok: false, pending: true, job: pending };
-        }
-        job = await updateJob(jobId, { taskId: recoveredTaskId });
-        await chrome.storage.session.remove(jobSecretKey(jobId));
-      } catch {
-        const pending = await markCancellationPending(
-          jobId,
-          "Нет связи со StreamDock. Отмена продолжится после восстановления связи.",
-          "Запустите StreamDock и снова откройте страницу загрузки."
-        );
-        return { ok: false, pending: true, job: pending };
-      }
-    } else if (!jobSubmissions.has(jobId)) {
-      await deleteJob(jobId, { markCancelled: true });
-      return { ok: true, removed: true, cancelled: true, job: null };
-    } else {
-      return {
-        ok: false,
-        pending: true,
-        job,
-        message: "Ждём, пока локальное приложение примет загрузку для отмены."
-      };
-    }
+  stopTelegramTransfer(jobId);
+  if (!job.taskId && !job.submissionAttempted && job.queuedAt != null) {
+    return finishJobCancellation(jobId, "Ролик убран из очереди");
   }
 
-  if (!job?.taskId) {
-    return { ok: true, removed: true, cancelled: await isCancelledJob(jobId), job: null };
+  let receipt = await requestReceipt(jobId, { cancel: !job.cancellationSent });
+  if (job.cancellationSent && receipt?.state === "cancelling" && !receipt.task_id) {
+    // The app restarted after saving the cancellation, but before finishing cleanup.
+    receipt = await requestReceipt(jobId, { cancel: true });
   }
-
-  const taskUrl = `${APP_URL}/api/tasks/${encodeURIComponent(job.taskId)}`;
-  let backendTask = null;
-  let backendTaskMissing = false;
-  try {
-    const cancelResponse = await fetch(`${taskUrl}/cancel`, { method: "POST" });
-    backendTask = await cancelResponse.json().catch(() => ({}));
-    if (cancelResponse.status === 404) {
-      backendTaskMissing = true;
-    } else if (!cancelResponse.ok) {
-      const pending = await markCancellationPending(
-        jobId,
-        "Не удалось подтвердить отмену. Повторим при следующем открытии.",
-        "Проверьте, запущен ли StreamDock."
-      );
-      return { ok: false, pending: true, job: pending };
-    }
-  } catch {
-    const pending = await markCancellationPending(
-      jobId,
-      "Нет связи со StreamDock. Отмена продолжится после восстановления связи.",
-      "Запустите StreamDock и снова откройте страницу загрузки."
-    );
-    return { ok: false, pending: true, job: pending };
+  if (receipt?.state === "cancelled") {
+    return finishJobCancellation(jobId, "Скачанные файлы удалены");
   }
-
-  const terminalStatuses = new Set(["cancelled", "completed", "failed"]);
-  const deadline = Date.now() + CANCEL_MAX_WAIT_MS;
-  while (!backendTaskMissing && !terminalStatuses.has(backendTask?.status) && Date.now() < deadline) {
-    await wait(CANCEL_POLL_INTERVAL_MS);
-    try {
-      const taskResponse = await fetch(taskUrl, { cache: "no-store" });
-      if (taskResponse.status === 404) {
-        backendTaskMissing = true;
-        break;
-      }
-      if (!taskResponse.ok) throw new Error("task status unavailable");
-      backendTask = await taskResponse.json().catch(() => ({}));
-    } catch {
-      const pending = await markCancellationPending(
-        jobId,
-        "Связь прервалась во время очистки. Повторим при следующем открытии.",
-        "Запустите StreamDock и снова откройте страницу загрузки."
-      );
-      return { ok: false, pending: true, job: pending };
-    }
+  if (receipt && ["cancel_failed", "completed", "failed"].includes(receipt.state)) {
+    job = await storeCancellationFailure(jobId, receipt.error);
+    return { ok: true, job };
   }
-
-  if (!backendTaskMissing && !terminalStatuses.has(backendTask?.status)) {
-    const pending = await markCancellationPending(
-      jobId,
-      "StreamDock ещё удаляет временные файлы. Можно закрыть эту вкладку.",
-      null
-    );
-    return { ok: false, pending: true, job: pending };
-  }
-
-  try {
-    const deleteResponse = await fetch(taskUrl, { method: "DELETE" });
-    if (!deleteResponse.ok && deleteResponse.status !== 404) {
-      const pending = await markCancellationPending(
-        jobId,
-        "Очистка ещё не завершена. Повторим при следующем открытии.",
-        "StreamDock пока не подтвердил удаление данных загрузки."
-      );
-      return { ok: false, pending: true, job: pending };
-    }
-  } catch {
-    const pending = await markCancellationPending(
-      jobId,
-      "Нет связи во время финальной очистки. Повторим при следующем открытии.",
-      "Запустите StreamDock и снова откройте страницу загрузки."
-    );
-    return { ok: false, pending: true, job: pending };
-  }
-
-  await deleteJob(jobId, { markCancelled: true });
-  return { ok: true, removed: true, cancelled: true, job: null };
+  const connected = receipt?.state === "cancelling" || receipt?.state === "active";
+  job = await updateJob(jobId, {
+    stage: "cancelling", cancellationSent: connected || (job.cancellationSent && !receipt),
+    message: connected ? "Останавливаем загрузку и удаляем файлы" : "Ждём связи со StreamDock для отмены",
+    ...(connected ? { retryAt: null, connectionLost: false, connectionAttempts: 0 } : {})
+  });
+  return { ok: false, connected, job };
 }
 
 function cancelJob(jobId) {
@@ -396,31 +399,57 @@ function cancelJob(jobId) {
 }
 
 async function getJobResponse(jobId) {
-  const job = await getJob(jobId);
-  if (job?.stage === "cancelling") {
-    const result = await cancelJob(jobId);
-    if (result.removed) return { ok: true, job: null, cancelled: true };
-    return { ok: Boolean(result.job), job: result.job, pending: true };
-  }
-  if (job) return { ok: true, job };
+  const job = await getJob(jobId) || (await getQueueResponse()).jobs[jobId];
+  if (job) return { ok: true, job, cancelled: job.status === "cancelled" };
   return { ok: false, job: null, cancelled: await isCancelledJob(jobId) };
 }
 
 async function currentJobResponse() {
-  let job = await currentJob();
-  if (job?.stage === "cancelling") {
-    await cancelJob(job.id);
-    job = await currentJob();
-  }
-  return { ok: true, job };
+  const { currentJobId } = await readJobs();
+  const { jobs } = await getQueueResponse();
+  return { ok: true, job: nextDownloadJob(Object.values(jobs)) || jobs[currentJobId] || null };
 }
 
-async function resumePendingCancellations() {
-  const { jobs } = await readJobs();
-  const pendingJobIds = Object.values(jobs)
-    .filter((job) => job?.stage === "cancelling")
-    .map((job) => job.id);
-  await Promise.allSettled(pendingJobIds.map(cancelJob));
+function enqueueDownload(candidate, page) {
+  const next = downloadIntake.then(() => createDownloadJob(candidate, page));
+  downloadIntake = next.catch(() => {});
+  return next.then(async ({ sourceWindowId, ...result }) => {
+    if (!result.ok) return result;
+    const opening = jobPageOpening.then(() => openProgressPage(result.jobId, sourceWindowId));
+    jobPageOpening = opening.catch(() => {});
+    try {
+      await opening;
+      return { ...result, progressOpened: true };
+    } catch {
+      return { ...result, progressOpened: false };
+    }
+  });
+}
+
+async function openProgressPage(jobId = null, windowId = null) {
+  const base = chrome.runtime.getURL("progress.html");
+  const url = jobId ? `${base}?job=${encodeURIComponent(jobId)}` : base;
+  const scope = Number.isInteger(windowId) ? { windowId } : {};
+  const open = (await chrome.tabs.query(scope)).find((tab) => {
+    const address = tab.pendingUrl || tab.url;
+    return jobId ? address?.startsWith(`${base}?job=`) : address === base;
+  });
+  let tab;
+  if (open) {
+    const update = (open.pendingUrl || open.url) === url ? { active: true } : { url, active: true };
+    tab = await chrome.tabs.update(open.id, update).catch(() => null);
+  }
+  if (!tab) tab = await chrome.tabs.create({ ...scope, url, active: true });
+  if (Number.isInteger(tab.windowId) && chrome.windows) {
+    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  }
+  return { ok: true, tabId: tab.id };
+}
+
+function openQueuePage() {
+  if (queuePageOpening) return queuePageOpening;
+  queuePageOpening = openProgressPage().finally(() => { queuePageOpening = null; });
+  return queuePageOpening;
 }
 
 function connectNativePort() {
@@ -586,20 +615,44 @@ async function createDownloadJob(candidate, fallbackPage = {}) {
 
   const jobId = crypto.randomUUID();
   const createdAt = Date.now();
-  const title = safeText(candidate.pageTitle || fallbackPage.title, "Видео со страницы", 240);
-  const pageUrl = isHttpUrl(candidate.pageUrl) ? candidate.pageUrl : isHttpUrl(fallbackPage.url) ? fallbackPage.url : null;
-  const streamKind = ["hls", "dash", "video", "audio", "unknown"].includes(candidate.kind)
+  const telegram = telegramMedia(candidate.url);
+  const youtubeUrl = youtubeVideoUrl(candidate.url);
+  const instagram = instagramReel(candidate.pageUrl) || instagramReel(candidate.url) || instagramReel(fallbackPage.url);
+  if (candidate.kind === "audio" || (!youtubeUrl && !instagram && !hasAudioVideo(candidate))) {
+    return { ok: false, message: "Видео со звуком пока не найдено. Запустите ролик и обновите список." };
+  }
+  let tab;
+  if (Number.isInteger(candidate.tabId)) {
+    tab = await chrome.tabs.get(candidate.tabId).catch(() => null);
+    const samePage = youtubeUrl ? youtubeVideoUrl(tab?.url) === youtubeUrl
+      : instagram ? instagramReel(tab?.url)?.url === instagram.url
+      : (candidate.pageUrl || fallbackPage.url) === tab?.url;
+    const generation = tabGenerations.get(candidate.tabId);
+    if (!tab?.url || !samePage ||
+        (generation != null && candidate.pageGeneration != null && generation !== candidate.pageGeneration)) {
+      return { ok: false, message: "Страница с видео изменилась. Обновите список и выберите ролик снова." };
+    }
+    fallbackPage = { url: tab.url, title: tab.title };
+  }
+  const title = instagram ? `Ролик Instagram ${instagram.shortcode}` : safeText(telegram?.filename || candidate.pageTitle || fallbackPage.title, "Видео со страницы", 240);
+  const pageUrl = youtubeUrl || instagram?.url || (isHttpUrl(candidate.pageUrl) ? candidate.pageUrl : isHttpUrl(fallbackPage.url) ? fallbackPage.url : null);
+  const streamKind = ["hls", "dash", "video"].includes(candidate.kind)
     ? candidate.kind
     : "unknown";
 
   const safeJob = {
     id: jobId,
     title,
-    sourceHost: safeHost(candidate.url),
-    status: "preparing",
-    stage: "preparing",
+    sourceHost: youtubeUrl ? "YouTube" : instagram ? "Instagram" : safeHost(candidate.url),
+    includeTranscription: Boolean(instagram && candidate.includeTranscription),
+    includeDetails: Boolean(instagram && candidate.includeDetails),
+    supportsResume: !instagram && !telegram,
+    recoveryUrl: youtubeUrl || instagram?.url || null,
+    transport: telegram ? "telegram" : "http",
+    status: "pending",
+    stage: "queued",
     progress: null,
-    message: "Открываем постоянную страницу загрузки",
+    message: "Загрузка начнётся после предыдущих роликов",
     error: null,
     taskId: null,
     fileName: null,
@@ -611,148 +664,45 @@ async function createDownloadJob(candidate, fallbackPage = {}) {
     updatedAt: createdAt
   };
   const secretPayload = {
-    stream_url: candidate.url,
+    stream_url: youtubeUrl || instagram?.url || candidate.url,
     page_url: pageUrl,
     title,
     stream_kind: streamKind,
-    request_headers: sanitizeStoredHeaders(candidate.requestHeaders || {}),
+    request_headers: youtubeUrl ? {} : sanitizeStoredHeaders(candidate.requestHeaders || {}),
     client_request_id: jobId
   };
+  if (youtubeUrl && tab?.url.startsWith(`${YOUTUBE_ORIGIN}/`)) secretPayload.youtube_tab_id = tab.id;
+  if (instagram) {
+    const stored = await chrome.storage.session.get(`${INSTAGRAM_HEADERS_PREFIX}${candidate.tabId}`);
+    // Cookies самого Instagram не берутся из запросов соседних CDN.
+    secretPayload.request_headers = sanitizeStoredHeaders(stored[`${INSTAGRAM_HEADERS_PREFIX}${candidate.tabId}`] || {});
+    secretPayload.request_headers.Referer = instagram.url;
+    secretPayload.include_transcription = candidate.includeTranscription === true;
+    secretPayload.include_details = candidate.includeDetails === true;
+    const details = normalizeBrowserInstagramDetails(candidate.instagramDetails, instagram.url);
+    if (secretPayload.include_details && details) secretPayload.instagram_details = details;
+    if (candidate.source === "instagram" && instagramMediaUrl(candidate.instagramMediaUrl)) {
+      secretPayload.instagram_media_url = candidate.instagramMediaUrl;
+    }
+  }
+  if (telegram) {
+    if (!tab?.url?.startsWith("https://web.telegram.org/k/")) {
+      return { ok: false, message: "Откройте исходную вкладку Telegram с видео." };
+    }
+    Object.assign(secretPayload, { transport: "telegram", tab_id: tab.id, page_url: tab.url,
+      filename: telegram.filename, total_bytes: telegram.totalBytes, mime_type: telegram.mimeType });
+    secretPayload.request_headers = {};
+  }
 
-  await chrome.storage.session.set({ [jobSecretKey(jobId)]: secretPayload });
-  await writeJob(safeJob);
-  let tab;
   try {
-    tab = await chrome.tabs.create({ url: chrome.runtime.getURL(`progress.html?job=${encodeURIComponent(jobId)}`) });
+    await chrome.storage.session.set({ [jobSecretKey(jobId)]: secretPayload });
+    await writeJob(safeJob);
   } catch (error) {
     await chrome.storage.session.remove(jobSecretKey(jobId));
-    await updateJob(jobId, {
-      status: "failed",
-      stage: "error",
-      message: "Не удалось открыть страницу загрузки",
-      error: "Перезагрузите расширение и попробуйте снова."
-    });
     throw error;
   }
-  void ensureJobStarted(jobId);
-  return { ok: true, jobId, tabId: tab.id };
-}
-
-function resumeCancellationAfterSubmission(jobId, job) {
-  if (job?.stage === "cancelling") {
-    setTimeout(() => void cancelJob(jobId), 0);
-  }
-  return job;
-}
-
-async function ensureJobStarted(jobId) {
-  const storedJob = await getJob(jobId);
-  if (storedJob?.stage === "cancelling") return cancelJob(jobId);
-  if (jobSubmissions.has(jobId)) return jobSubmissions.get(jobId);
-
-  const submission = (async () => {
-    const job = await getJob(jobId);
-    if (!job) throw new Error("Загрузка не найдена");
-    if (job.taskId) return { ok: true, job };
-
-    const stored = await chrome.storage.session.get(jobSecretKey(jobId));
-    const secret = stored[jobSecretKey(jobId)];
-    if (!secret) {
-      const expired = await updateJob(jobId, {
-        status: "failed",
-        stage: "error",
-        message: "Данные этой загрузки больше недоступны",
-        error: "Вернитесь на страницу с видео и начните загрузку заново."
-      });
-      return { ok: false, job: resumeCancellationAfterSubmission(jobId, expired) };
-    }
-
-    await updateJob(jobId, {
-      status: "preparing",
-      stage: "preparing",
-      message: "Передаём видео локальному приложению",
-      error: null
-    });
-
-    try {
-      const response = await fetch(`${APP_URL}/api/extension/download`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-StreamDock-Extension": "1"
-        },
-        body: JSON.stringify(secret)
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const retryable = response.status >= 500;
-        const updated = await updateJob(jobId, {
-          status: retryable ? "disconnected" : "failed",
-          stage: retryable ? "disconnected" : "error",
-          message: retryable ? "Локальное приложение временно недоступно" : "Не удалось начать загрузку",
-          error: safeText(data.detail, "Проверьте страницу с видео и попробуйте снова", 300)
-        });
-        return { ok: false, retryable, job: resumeCancellationAfterSubmission(jobId, updated) };
-      }
-
-      const taskId = safeText(data.task_id, "", 80);
-      if (!taskId) {
-        const invalidResponse = await updateJob(jobId, {
-          status: "failed",
-          stage: "error",
-          message: "Локальное приложение вернуло неполный ответ",
-          error: "Перезапустите StreamDock и начните загрузку заново."
-        });
-        return {
-          ok: false,
-          retryable: false,
-          job: resumeCancellationAfterSubmission(jobId, invalidResponse)
-        };
-      }
-
-      const updated = await updateJob(jobId, {
-        taskId,
-        status: "pending",
-        stage: "preparing",
-        message: "Загрузка передана локальному приложению",
-        error: null
-      });
-      await chrome.storage.session.remove(jobSecretKey(jobId));
-      return { ok: true, job: resumeCancellationAfterSubmission(jobId, updated) };
-    } catch {
-      const updated = await updateJob(jobId, {
-        status: "disconnected",
-        stage: "disconnected",
-        message: "Не удаётся связаться с локальным приложением",
-        error: "Запустите StreamDock или дождитесь восстановления связи."
-      });
-      return {
-        ok: false,
-        retryable: true,
-        job: resumeCancellationAfterSubmission(jobId, updated)
-      };
-    }
-  })().finally(() => jobSubmissions.delete(jobId));
-
-  jobSubmissions.set(jobId, submission);
-  return submission;
-}
-
-async function saveJobSnapshot(jobId, snapshot = {}) {
-  const allowedStatus = ["pending", "running", "completed", "failed", "cancelled", "disconnected"];
-  const safeSnapshot = {
-    status: allowedStatus.includes(snapshot.status) ? snapshot.status : "running",
-    stage: safeText(snapshot.stage, "preparing", 40),
-    progress: safeNumber(snapshot.progress),
-    message: safeText(snapshot.message, "Загрузка продолжается", 300),
-    error: snapshot.error ? safeText(snapshot.error, "", 300) : null,
-    fileName: snapshot.fileName ? safeText(snapshot.fileName, "", 260) : null,
-    downloadedBytes: safeNumber(snapshot.downloadedBytes),
-    totalBytes: safeNumber(snapshot.totalBytes),
-    speedBytesPerSecond: safeNumber(snapshot.speedBytesPerSecond),
-    etaSeconds: safeNumber(snapshot.etaSeconds)
-  };
-  return updateJob(jobId, safeSnapshot);
+  wakeDownloadQueueIfIdle();
+  return { ok: true, jobId, sourceWindowId: tab?.windowId };
 }
 
 function responseContentType(responseHeaders = []) {
@@ -764,8 +714,14 @@ function isMediaResponse(contentType) {
   return MEDIA_CONTENT_TYPES.some((type) => contentType.startsWith(type));
 }
 
-async function persistCandidate(tabId, rawCandidate) {
+async function persistCandidate(tabId, rawCandidate, generation, expectedPage) {
   if (!Number.isInteger(tabId) || tabId < 0 || !isHttpUrl(rawCandidate.url)) return;
+  if ((tabGenerations.get(tabId) || 0) !== generation) return;
+  const telegram = telegramMedia(rawCandidate.url);
+  if (safeHost(rawCandidate.url) === "web.telegram.org" && !telegram) return;
+  const url = kinescopeMasterUrl(rawCandidate.url) || rawCandidate.url;
+  const kind = telegram ? "video" : rawCandidate.kind || mediaKind(url, rawCandidate.contentType);
+  if (kind === "audio") return;
 
   let tab;
   try {
@@ -773,36 +729,67 @@ async function persistCandidate(tabId, rawCandidate) {
   } catch {
     return;
   }
+  if (!isHttpUrl(tab?.url) || (expectedPage && tab.url !== expectedPage)) return;
 
   const key = storageKey(tabId);
   const stored = await chrome.storage.session.get(key);
-  const current = Array.isArray(stored[key]) ? stored[key] : [];
+  if ((tabGenerations.get(tabId) || 0) !== generation) return;
+  const current = Array.isArray(stored[key]) ? stored[key].filter((item) => item.pageUrl === tab.url) : [];
   const candidate = {
-    url: rawCandidate.url,
-    kind: rawCandidate.kind || mediaKind(rawCandidate.url, rawCandidate.contentType),
+    url,
+    kind,
+    fromChildPlaylist: rawCandidate.fromChildPlaylist || url !== rawCandidate.url,
+    hasAudioVideo: rawCandidate.hasAudioVideo === true && url === rawCandidate.url,
+    manifestObserved: rawCandidate.manifestObserved === true,
+    manifestCheckedAt: 0,
+    frameId: Number.isInteger(rawCandidate.frameId) ? rawCandidate.frameId : 0,
+    documentId: rawCandidate.documentId || null,
+    frameOrigin: rawCandidate.frameOrigin || (rawCandidate.frameId ? null : new URL(tab.url).origin),
     contentType: rawCandidate.contentType || "",
-    requestHeaders: rawCandidate.requestHeaders || {},
+    requestHeaders: telegram ? {} : rawCandidate.requestHeaders || {},
     pageUrl: isHttpUrl(tab.url) ? tab.url : "",
     pageTitle: String(tab.title || "Видео со страницы").slice(0, 240),
-    detectedAt: Date.now()
+    pageGeneration: generation,
+    detectedAt: Date.now(),
+    tabId,
+    ...(rawCandidate.source === "instagram" ? { source: "instagram",
+      instagramMediaUrl: instagramMediaUrl(rawCandidate.instagramMediaUrl) ? rawCandidate.instagramMediaUrl : null,
+      instagramDetails: normalizeBrowserInstagramDetails(rawCandidate.instagramDetails, tab.url) } : {}),
+    ...(telegram ? { filename: telegram.filename, totalBytes: telegram.totalBytes } : {})
   };
 
-  const previous = current.find((item) => item.url === candidate.url);
-  if (previous && Object.keys(candidate.requestHeaders).length === 0) {
+  const previous = current.find((item) => mediaCandidateKey(item) === mediaCandidateKey(candidate));
+  if (rawCandidate.manifestChecked) {
+    if (previous?.url !== candidate.url || previous.documentId !== candidate.documentId) return;
+    Object.assign(candidate, previous, {
+      hasAudioVideo: candidate.hasAudioVideo || previous.hasAudioVideo,
+      manifestCheckedAt: Date.now()
+    });
+  }
+  if (previous && candidate.fromChildPlaylist && !rawCandidate.manifestChecked &&
+      (!previous.fromChildPlaylist || previous.hasAudioVideo)) return;
+  if (previous && (previous.url === candidate.url || telegram)) {
+    candidate.hasAudioVideo ||= previous.hasAudioVideo === true;
+    candidate.manifestObserved ||= previous.manifestObserved === true;
+    candidate.manifestCheckedAt ||= previous.manifestCheckedAt || 0;
+    if (candidate.kind === "unknown") candidate.kind = previous.kind;
+    candidate.contentType ||= previous.contentType;
+  }
+  if (!telegram && previous && Object.keys(candidate.requestHeaders).length === 0) {
     candidate.requestHeaders = previous.requestHeaders || {};
   }
 
-  const updated = [candidate, ...current.filter((item) => item.url !== candidate.url)]
+  const updated = [candidate, ...current.filter((item) => mediaCandidateKey(item) !== mediaCandidateKey(candidate))]
     .sort((left, right) => candidatePriority(right) - candidatePriority(left) || right.detectedAt - left.detectedAt)
     .slice(0, MAX_CANDIDATES);
   await chrome.storage.session.set({ [key]: updated });
   await chrome.action.setBadgeBackgroundColor({ tabId, color: "#315EF4" });
-  await chrome.action.setBadgeText({ tabId, text: String(updated.length) });
+  const count = visibleMediaCandidates(updated, tab.url).length;
+  await chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" });
 }
 
-function saveCandidate(tabId, rawCandidate) {
+function queueCandidateMutation(tabId, persist) {
   const previousWrite = candidateWriteQueues.get(tabId) || Promise.resolve();
-  const persist = () => persistCandidate(tabId, rawCandidate);
   const queuedWrite = previousWrite.then(persist, persist);
   candidateWriteQueues.set(tabId, queuedWrite);
 
@@ -815,34 +802,97 @@ function saveCandidate(tabId, rawCandidate) {
   return queuedWrite;
 }
 
+function saveCandidate(tabId, rawCandidate, generation = tabGenerations.get(tabId) || 0, expectedPage = null) {
+  return queueCandidateMutation(tabId, () => persistCandidate(tabId, rawCandidate, generation, expectedPage));
+}
+
+async function listMediaCandidates(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab?.url) return [];
+  const generation = tabGenerations.get(tabId) || 0;
+  const key = storageKey(tabId);
+  const readCandidates = async () => ((await chrome.storage.session.get(key))[key] || [])
+    .filter(candidate => candidate.pageUrl === tab.url);
+  let candidates = await readCandidates();
+  if (!youtubeVideoUrl(tab.url) && !instagramPage(tab.url)) {
+    const manifests = candidates.filter(item => !hasAudioVideo(item) && item.manifestObserved && item.frameOrigin &&
+      (item.kind === "hls" || item.kind === "dash"))
+      .sort((left, right) => left.manifestCheckedAt - right.manifestCheckedAt).slice(0, MAX_MANIFEST_CHECKS);
+    await Promise.all(manifests.map(candidate => {
+      const checkKey = JSON.stringify([tabId, generation, candidate.url]);
+      let check = pendingManifestChecks.get(checkKey);
+      if (!check) {
+        const target = candidate.documentId ? { tabId, documentIds: [candidate.documentId] }
+          : { tabId, frameIds: [candidate.frameId] };
+        check = chrome.scripting.executeScript({ target, func: inspectMediaManifest,
+          args: [candidate.url, candidate.kind, candidate.frameOrigin, Boolean(candidate.requestHeaders?.Cookie)]
+        }).catch(() => []).then(results => saveCandidate(tabId, {
+          ...candidate, hasAudioVideo: results.some(result => result.result === true), manifestChecked: true
+        }, generation, tab.url)).catch(() => {}).finally(() => pendingManifestChecks.delete(checkKey));
+        pendingManifestChecks.set(checkKey, check);
+      }
+      return check;
+    }));
+    if (manifests.length) candidates = await readCandidates();
+  }
+  if ((tabGenerations.get(tabId) || 0) !== generation) return [];
+  const visible = visibleMediaCandidates(candidates, tab.url);
+  await chrome.action.setBadgeText({ tabId, text: visible.length ? String(visible.length) : "" }).catch(() => {});
+  return visible;
+}
+
+function clearCandidates(tabId, clearBadge = true) {
+  return queueCandidateMutation(tabId, async () => {
+    await chrome.storage.session.remove(storageKey(tabId));
+    if (clearBadge) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const count = visibleMediaCandidates([], tab?.url).length;
+      if (count) await chrome.action.setBadgeBackgroundColor({ tabId, color: "#315EF4" }).catch(() => {});
+      await chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" }).catch(() => {});
+    }
+  });
+}
+
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (details.tabId < 0 || !isHttpUrl(details.url)) return;
+    const youtubeRequest = youtubeSessionRequests.get(details.tabId);
+    if (youtubeRequest?.videoUrl === details.url && details.initiator === YOUTUBE_ORIGIN &&
+        details.frameId === 0 && details.type === "xmlhttprequest" && details.method === "GET") {
+      const cookie = details.requestHeaders?.find(header => header.name.toLowerCase() === "cookie");
+      youtubeRequest.sessionHeader = youtubeSessionHeader(cookie?.value);
+      return;
+    }
     const headers = filterRequestHeaders(details.requestHeaders);
-    pendingHeaders.set(details.requestId, headers);
-    if (MEDIA_URL_PATTERN.test(details.url)) {
-      void saveCandidate(details.tabId, {
-        url: details.url,
-        kind: mediaKind(details.url),
-        requestHeaders: headers
-      });
+    const previous = pendingHeaders.get(details.requestId);
+    const generation = previous?.generation ?? (tabGenerations.get(details.tabId) || 0);
+    pendingHeaders.set(details.requestId, { headers, generation, tabId: details.tabId });
+    if (instagramPage(details.url)) {
+      void chrome.storage.session.set({ [`${INSTAGRAM_HEADERS_PREFIX}${details.tabId}`]: headers });
     }
   },
-  { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
+  { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "media", "xmlhttprequest", "other"] },
   ["requestHeaders", "extraHeaders"]
 );
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0 || !isHttpUrl(details.url)) return;
+    const origin = pendingHeaders.get(details.requestId);
+    if (!origin || origin.tabId !== details.tabId || origin.generation !== (tabGenerations.get(details.tabId) || 0)) return;
+    if (details.statusCode && (details.statusCode < 200 || details.statusCode >= 400)) return;
     const contentType = responseContentType(details.responseHeaders);
-    if (!isMediaResponse(contentType)) return;
+    if (!isMediaResponse(contentType) && !MEDIA_URL_PATTERN.test(details.url) && !telegramMedia(details.url)) return;
     void saveCandidate(details.tabId, {
       url: details.url,
       kind: mediaKind(details.url, contentType),
+      frameId: details.frameId,
+      documentId: details.documentId,
+      frameOrigin: details.initiator,
+      manifestObserved: details.statusCode >= 200 && details.statusCode < 300,
       contentType,
-      requestHeaders: pendingHeaders.get(details.requestId) || {}
-    });
+      requestHeaders: origin.headers
+    }, origin.generation).catch(() => {});
   },
   { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other"] },
   ["responseHeaders", "extraHeaders"]
@@ -856,55 +906,65 @@ chrome.webRequest.onCompleted.addListener(forgetRequest, { urls: ["http://*/*", 
 chrome.webRequest.onErrorOccurred.addListener(forgetRequest, { urls: ["http://*/*", "https://*/*"] });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status !== "loading") return;
-  void chrome.storage.session.remove(storageKey(tabId));
-  void chrome.action.setBadgeText({ tabId, text: "" });
+  if (changeInfo.status !== "loading" && !changeInfo.url) return;
+  tabGenerations.set(tabId, ++navigationGeneration);
+  void clearCandidates(tabId).catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  void chrome.storage.session.remove(storageKey(tabId));
+  tabGenerations.delete(tabId);
+  for (const [requestId, entry] of pendingHeaders) {
+    if (entry.tabId === tabId) pendingHeaders.delete(requestId);
+  }
+  void clearCandidates(tabId, false).catch(() => {});
+  void chrome.storage.session.remove(`${INSTAGRAM_HEADERS_PREFIX}${tabId}`);
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const trustedMessage = sender.id === chrome.runtime.id &&
+    (!sender.tab || sender.url?.startsWith(chrome.runtime.getURL("")));
+  if (!trustedMessage) return false;
   if (message?.type === "LIST_CANDIDATES" && Number.isInteger(message.tabId)) {
-    chrome.storage.session.get(storageKey(message.tabId)).then((stored) => {
-      sendResponse({ candidates: stored[storageKey(message.tabId)] || [] });
-    });
+    listMediaCandidates(message.tabId).then(candidates => sendResponse({ candidates }), () => sendResponse({ candidates: [] }));
     return true;
   }
 
   if (message?.type === "SAVE_CANDIDATES" && Number.isInteger(message.tabId)) {
     const candidates = Array.isArray(message.candidates) ? message.candidates.slice(0, MAX_CANDIDATES) : [];
-    Promise.all(candidates.map((candidate) => saveCandidate(message.tabId, candidate))).then(() => {
-      sendResponse({ ok: true });
-    });
+    const generation = tabGenerations.get(message.tabId) || 0;
+    Promise.all(candidates.map((candidate) => saveCandidate(message.tabId,
+      { ...candidate, manifestObserved: false, manifestChecked: false }, generation, message.pageUrl)))
+      .then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
 
-  const trustedMessage = sender.id === chrome.runtime.id;
-  if (!trustedMessage) return false;
-
   let operation = null;
   if (message?.type === "APP_COMMAND") {
-    operation = appCommand(message.command);
+    operation = appCommand(message.command).then(async (result) => {
+      if (message.command === "start" && result.state === "running") {
+        const { job } = await currentJobResponse();
+        if (job?.connectionLost) await updateJob(job.id, { retryAt: null });
+        wakeDownloadQueue();
+      }
+      return result;
+    });
   } else if (message?.type === "START_DOWNLOAD") {
-    operation = createDownloadJob(message.candidate, message.page);
-  } else if (message?.type === "ENSURE_JOB_STARTED" && typeof message.jobId === "string") {
-    operation = ensureJobStarted(message.jobId);
+    operation = enqueueDownload(message.candidate, message.page);
+  } else if (message?.type === "RESUME_JOB" && typeof message.jobId === "string") {
+    operation = resumeDownloadJob(message.jobId);
   } else if (message?.type === "GET_JOB" && typeof message.jobId === "string") {
     operation = getJobResponse(message.jobId);
   } else if (message?.type === "GET_CURRENT_JOB") {
     operation = currentJobResponse();
+  } else if (message?.type === "GET_QUEUE") {
+    operation = getQueueResponse();
+  } else if (message?.type === "CLEAR_QUEUE" &&
+      (message.jobId == null || /^[a-zA-Z0-9_-]{8,64}$/.test(message.jobId))) {
+    operation = clearSharedQueue(message.jobId);
   } else if (message?.type === "CANCEL_JOB" && typeof message.jobId === "string") {
-    operation = cancelJob(message.jobId);
-  } else if (message?.type === "DELETE_JOB" && typeof message.jobId === "string") {
-    operation = deleteJob(message.jobId);
-  } else if (message?.type === "SAVE_JOB_SNAPSHOT" && typeof message.jobId === "string") {
-    operation = saveJobSnapshot(message.jobId, message.snapshot).then((job) => ({ ok: Boolean(job), job }));
-  } else if (message?.type === "OPEN_JOB_PROGRESS" && typeof message.jobId === "string") {
-    operation = chrome.tabs
-      .create({ url: chrome.runtime.getURL(`progress.html?job=${encodeURIComponent(message.jobId)}`) })
-      .then((tab) => ({ ok: true, tabId: tab.id }));
+    operation = cancelJob(message.jobId).finally(() => wakeDownloadQueue());
+  } else if (message?.type === "OPEN_QUEUE") {
+    operation = openQueuePage();
   }
 
   if (operation) {
@@ -915,7 +975,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({
           ok: false,
           state: "error",
-          message: "Не удалось открыть страницу загрузки. Перезагрузите расширение и попробуйте снова."
+          message: "Не удалось выполнить действие. Перезагрузите расширение и попробуйте снова."
         });
       });
     return true;
@@ -924,4 +984,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-void resumePendingCancellations();
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === DOWNLOAD_QUEUE_ALARM) wakeDownloadQueue();
+});
+wakeDownloadQueue();

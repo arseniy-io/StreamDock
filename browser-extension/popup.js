@@ -1,4 +1,5 @@
 const APP_URL = "http://127.0.0.1:8765";
+document.body.classList.toggle("is-page-preview", location.protocol !== "chrome-extension:");
 const connectionCard = document.querySelector("#connectionCard");
 const connectionTitle = document.querySelector("#connectionTitle");
 const connectionText = document.querySelector("#connectionText");
@@ -13,11 +14,25 @@ const openProgressButton = document.querySelector("#openProgressButton");
 const streamList = document.querySelector("#streamList");
 const streamCount = document.querySelector("#streamCount");
 const emptyState = document.querySelector("#emptyState");
+const streamsTitle = document.querySelector("#streamsTitle");
+const instagramDetailsOption = document.querySelector("#instagramDetailsOption");
+const instagramIncludeDetails = document.querySelector("#instagramIncludeDetails");
+const instagramDetailsError = document.querySelector("#instagramDetailsError");
+const DETAILS_PREFERENCE = "instagram-include-details";
+const JOBS_KEY = "downloadJobs";
+instagramIncludeDetails.addEventListener("change", async () => {
+  try {
+    if (globalThis.chrome?.storage?.local) await chrome.storage.local.set({ [DETAILS_PREFERENCE]: instagramIncludeDetails.checked });
+    else localStorage.setItem(DETAILS_PREFERENCE, String(instagramIncludeDetails.checked));
+    instagramDetailsError.textContent = "";
+  } catch { instagramDetailsError.textContent = "Выбор применится к этой загрузке. Настройку для следующего запуска сохранить не удалось."; }
+});
 
 let appOnline = false;
 let appManaged = false;
 let activeTab = null;
 let currentDownloadJob = null;
+let currentJobRead = 0;
 let renderedCandidates = [];
 
 function setConnectionState(result) {
@@ -50,20 +65,10 @@ function setConnectionState(result) {
   startButton.textContent = state === "starting" ? "Запускаем..." : state === "error" ? "Повторить" : "Запустить";
   stopButton.hidden = !appOnline;
   stopButton.disabled = busy;
-  stopButton.textContent = state === "stopping" ? "Останавливаем..." : "Остановить";
+  stopButton.textContent = state === "stopping" ? "Останавливаем..." : "Остановить StreamDock";
   openAppButton.disabled = !appOnline;
 
   renderCandidates(renderedCandidates);
-}
-
-function kindLabel(kind) {
-  return {
-    hls: "HLS",
-    dash: "DASH",
-    video: "Видео",
-    audio: "Аудио",
-    unknown: "Поток"
-  }[kind] || "Поток";
 }
 
 function safeHost(value) {
@@ -74,55 +79,25 @@ function safeHost(value) {
   }
 }
 
-function isCompletePlaylist(candidate) {
-  try {
-    const path = new URL(candidate.url).pathname.toLowerCase();
-    return path.endsWith("/master.m3u8") || path.endsWith("/master.mpd") || path.endsWith("/manifest.mpd");
-  } catch {
-    return false;
-  }
-}
-
 function downloadCandidates(candidates) {
-  const completePlaylists = candidates.filter(isCompletePlaylist);
-  return completePlaylists.length > 0 ? completePlaylists : candidates;
-}
-
-function scanPageForMedia() {
-  const urls = new Set();
-  const add = (value) => {
-    if (typeof value !== "string") return;
-    try {
-      const parsed = new URL(value, document.baseURI);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") urls.add(parsed.href);
-    } catch {
-      // Неполные и blob-адреса не передаются локальному приложению.
-    }
-  };
-
-  document.querySelectorAll("video, audio, source").forEach((element) => {
-    add(element.currentSrc);
-    add(element.src);
-  });
-  performance.getEntriesByType("resource").forEach((entry) => {
-    if (/\.(m3u8|mpd|mp4|webm|m4v|mov|m4a|aac)(?:$|[?#])/i.test(entry.name)) add(entry.name);
-  });
-
-  return [...urls].slice(0, 12).map((url) => ({ url }));
+  return visibleMediaCandidates(candidates, activeTab?.url);
 }
 
 async function collectPageCandidates() {
-  if (!activeTab?.id || !activeTab.url?.startsWith("http")) return;
+  const page = activeTab;
+  if (!page?.id || !page.url?.startsWith("http")) return;
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: activeTab.id, allFrames: true },
+      target: { tabId: page.id, allFrames: true },
       func: scanPageForMedia
     });
-    const candidates = results.flatMap((result) => result.result || []);
+    const candidates = results.flatMap(({ result, frameId, documentId }) =>
+      (result || []).map(candidate => ({ ...candidate, frameId, documentId })));
     if (candidates.length > 0) {
       await chrome.runtime.sendMessage({
         type: "SAVE_CANDIDATES",
-        tabId: activeTab.id,
+        tabId: page.id,
+        pageUrl: page.url,
         candidates
       });
     }
@@ -138,13 +113,27 @@ async function listCandidates() {
 }
 
 function renderCandidates(candidates) {
+  instagramDetailsOption.hidden = !candidates.some(candidate => candidate.source === "instagram");
+  instagramIncludeDetails.disabled = !appOnline;
   renderedCandidates = Array.isArray(candidates) ? candidates : [];
   streamList.replaceChildren();
   streamCount.textContent = String(renderedCandidates.length);
   emptyState.hidden = renderedCandidates.length > 0;
+  const instagram = instagramPage(activeTab?.url) || renderedCandidates.some(item => item.source === "instagram");
+  streamList.classList.toggle("is-instagram", instagram);
+  streamsTitle.textContent = instagram ? "Скачать ролик Instagram" : "Видео со звуком";
+  if (instagram) {
+    emptyState.querySelector("strong").textContent = instagramReel(activeTab?.url) ? "Видео пока не найдено" : "Откройте отдельный ролик";
+    emptyState.querySelector("p").textContent = instagramReel(activeTab?.url)
+      ? "Запустите ролик на несколько секунд и обновите список."
+      : "Выберите ролик в профиле и запустите его. Для него появятся два варианта скачивания.";
+  } else {
+    emptyState.querySelector("strong").textContent = "Видео со звуком пока не найдено";
+    emptyState.querySelector("p").textContent = "Запустите видео на странице на несколько секунд и нажмите обновить.";
+  }
 
   renderedCandidates.forEach((candidate) => {
-    const completePlaylist = isCompletePlaylist(candidate);
+    const telegram = telegramMedia(candidate.url);
     const card = document.createElement("article");
     card.className = "stream-card";
 
@@ -153,37 +142,43 @@ function renderCandidates(candidates) {
 
     const host = document.createElement("span");
     host.className = "stream-card__host";
-    host.textContent = safeHost(candidate.url);
+    host.textContent = candidate.source === "instagram"
+      ? candidate.includeTranscription ? "Видео, звук и транскрибация" : "Ролик Instagram"
+      : safeHost(candidate.url);
+    if (candidate.source === "instagram") card.classList.add("is-instagram");
 
     const kind = document.createElement("span");
-    kind.className = completePlaylist ? "kind-badge is-recommended" : "kind-badge";
-    kind.textContent = completePlaylist ? "Видео + звук" : kindLabel(candidate.kind);
+    kind.className = "kind-badge is-recommended";
+    kind.textContent = "Видео + звук";
 
     const url = document.createElement("p");
     url.className = "stream-card__url";
-    url.textContent = candidate.url;
-    url.title = candidate.url;
+    url.textContent = telegram ? `${telegram.filename} · ${(telegram.totalBytes / 1024 / 1024).toFixed(1)} МБ` : candidate.url;
+    url.title = telegram ? telegram.filename : candidate.url;
 
     const button = document.createElement("button");
     button.className = "primary-button";
     button.type = "button";
-    button.textContent = completePlaylist ? "Скачать в хорошем качестве" : "Скачать видео";
+    button.textContent = candidate.source === "instagram" && candidate.includeTranscription
+      ? "Скачать с транскрибацией" : "Скачать видео + звук";
     button.disabled = !appOnline;
     button.addEventListener("click", () => startDownload(candidate, button));
 
     top.append(host, kind);
     card.append(top, url);
-    if (completePlaylist) {
-      const recommendation = document.createElement("p");
-      recommendation.className = "stream-card__recommendation";
-      recommendation.textContent = "Рекомендуемый поток: приложение объединит лучшее изображение и звук.";
-      card.append(recommendation);
+    if (candidate.source === "instagram") {
+      const hint = document.createElement("p");
+      hint.className = "stream-card__recommendation";
+      hint.textContent = candidate.includeTranscription
+        ? "Видео, отдельное аудио и текст сохранятся в одной папке. Речь распознаётся на компьютере."
+        : "Видео со звуком сохранится в отдельной папке этого ролика.";
+      card.append(hint);
     }
-    if (candidate.kind === "dash") {
-      const warning = document.createElement("p");
-      warning.className = "stream-card__warning";
-      warning.textContent = "Защищённые DRM-потоки не поддерживаются.";
-      card.append(warning);
+    if (telegram) {
+      const hint = document.createElement("p");
+      hint.className = "stream-card__recommendation";
+      hint.textContent = "Оставьте вкладку Telegram открытой до окончания загрузки.";
+      card.append(hint);
     }
     card.append(button);
     streamList.append(card);
@@ -211,18 +206,33 @@ function isActiveJob(job) {
 
 async function loadCurrentJob() {
   if (!globalThis.chrome?.runtime?.sendMessage) return;
+  const read = ++currentJobRead;
   const response = await chrome.runtime.sendMessage({ type: "GET_CURRENT_JOB" });
+  if (read !== currentJobRead) return;
   currentDownloadJob = response?.job || null;
   activeJobCard.hidden = !isActiveJob(currentDownloadJob);
   if (!activeJobCard.hidden) {
-    activeJobTitle.textContent = currentDownloadJob.status === "disconnected" ? "Загрузка ждёт подключения" : "Загрузка продолжается";
-    activeJobText.textContent = currentDownloadJob.title || "Откройте постоянную страницу, чтобы видеть прогресс.";
+    const title = {
+      reconnecting: "Восстанавливаем соединение",
+      queued: "Ролик в очереди",
+      preparing: "Подключаемся к источнику",
+      downloading: "Скачиваем видео",
+      saving: "Сохраняем файлы",
+      cancelling: "Отменяем загрузку"
+    }[currentDownloadJob.stage] || "Обрабатываем ролик";
+    const jobTitle = currentDownloadJob.title || "Откройте очередь, чтобы видеть прогресс.";
+    if (activeJobTitle.textContent !== title) activeJobTitle.textContent = title;
+    if (activeJobText.textContent !== jobTitle) activeJobText.textContent = jobTitle;
   }
 }
 
+globalThis.chrome?.storage?.onChanged?.addListener((changes, area) => {
+  if (area === "local" && changes[JOBS_KEY]) void loadCurrentJob().catch(() => {});
+});
+
 async function runAppCommand(command) {
   if (command === "stop" && isActiveJob(currentDownloadJob)) {
-    const confirmed = window.confirm("Остановка отменит текущую загрузку и завершит процессы StreamDock. Остановить?");
+    const confirmed = window.confirm("Остановка прервёт текущую загрузку. Остальные ролики будут ждать запуска StreamDock. Остановить?");
     if (!confirmed) return;
   }
 
@@ -236,22 +246,28 @@ async function runAppCommand(command) {
 
 async function startDownload(candidate, button) {
   button.disabled = true;
-  button.textContent = "Открываем загрузку...";
+  button.textContent = "Добавляем в очередь...";
   try {
     const response = await chrome.runtime.sendMessage({
       type: "START_DOWNLOAD",
-      candidate,
+      candidate: { ...candidate, tabId: activeTab?.id, includeDetails: candidate.source === "instagram" && instagramIncludeDetails.checked },
       page: {
         url: activeTab?.url || null,
         title: activeTab?.title || "Видео со страницы"
       }
     });
     if (response?.ok) {
-      window.close();
+      button.textContent = "Добавлено в очередь";
+      if (response.progressOpened) {
+        window.close();
+        return;
+      }
+      connectionText.textContent = "Ролик добавлен. Прогресс доступен в очереди.";
+      await loadCurrentJob().catch(() => {});
       return;
     }
     connectionCard.className = "connection-card is-error";
-    connectionTitle.textContent = "Не удалось открыть загрузку";
+    connectionTitle.textContent = "Не удалось добавить ролик";
     connectionText.textContent = response?.message || "Обновите страницу и попробуйте снова";
   } catch {
     connectionCard.className = "connection-card is-error";
@@ -263,6 +279,9 @@ async function startDownload(candidate, button) {
 }
 
 async function refreshCandidates() {
+  if (activeTab?.id && globalThis.chrome?.tabs?.get) {
+    activeTab = await chrome.tabs.get(activeTab.id).catch(() => activeTab);
+  }
   await collectPageCandidates();
   renderCandidates(downloadCandidates(await listCandidates()));
 }
@@ -280,21 +299,35 @@ startButton.addEventListener("click", () => runAppCommand("start"));
 stopButton.addEventListener("click", () => runAppCommand("stop"));
 openAppButton.addEventListener("click", () => chrome.tabs.create({ url: APP_URL }));
 openProgressButton.addEventListener("click", async () => {
-  if (!currentDownloadJob?.id) return;
-  await chrome.runtime.sendMessage({ type: "OPEN_JOB_PROGRESS", jobId: currentDownloadJob.id });
-  window.close();
+  const response = await chrome.runtime.sendMessage({ type: "OPEN_QUEUE" }).catch(() => null);
+  if (response?.ok) window.close();
+  else {
+    connectionCard.className = "connection-card is-error";
+    connectionTitle.textContent = "Не удалось открыть очередь";
+    connectionText.textContent = response?.message || "Обновите расширение и попробуйте снова.";
+  }
 });
 
 async function initialize() {
+  try {
+    const saved = globalThis.chrome?.storage?.local ? (await chrome.storage.local.get(DETAILS_PREFERENCE))[DETAILS_PREFERENCE] : localStorage.getItem(DETAILS_PREFERENCE);
+    instagramIncludeDetails.checked = saved !== false && saved !== "false";
+  } catch { /* По умолчанию подробные сведения включены. */ }
   if (!globalThis.chrome?.tabs?.query) {
     await checkApp();
     if (new URLSearchParams(location.search).get("preview") === "long") {
       renderCandidates([
         {
           url: "https://very-long-media-domain.example.com/training/course/lesson/live/master.m3u8?temporary_access_token=preview-value-with-a-very-long-address",
-          kind: "hls"
+          kind: "hls",
+          hasAudioVideo: true
         }
       ]);
+    } else if (["instagram", "instagram-offline", "instagram-profile"].includes(new URLSearchParams(location.search).get("preview"))) {
+      const mode = new URLSearchParams(location.search).get("preview");
+      activeTab = { url: mode === "instagram-profile" ? "https://www.instagram.com/example/reels/" : "https://www.instagram.com/reel/Example_123/" };
+      setConnectionState({ state: mode === "instagram-offline" ? "stopped" : "running", managed: false });
+      renderCandidates(downloadCandidates([{ url: activeTab.url, pageUrl: activeTab.url, source: "instagram", kind: "video" }]));
     } else {
       emptyState.hidden = false;
     }

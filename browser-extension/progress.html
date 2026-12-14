@@ -13,18 +13,30 @@
           <img src="icons/icon128.png" alt="" width="48" height="48">
           <div>
             <p class="eyebrow">StreamDock</p>
-            <strong>Постоянная страница загрузки</strong>
+            <h1 id="pageTitle">Очередь загрузок</h1>
           </div>
         </div>
         <span class="local-badge"><span aria-hidden="true"></span> Только на этом компьютере</span>
       </header>
 
-      <section class="download-card" id="downloadCard" aria-live="polite">
+      <section class="download-card queue-card" id="queuePanel" aria-label="Ролики в очереди" hidden>
+        <div class="queue-tools">
+          <button class="secondary-button" id="clearQueueButton" type="button" hidden>Очистить очередь</button>
+        </div>
+        <p class="source-host" id="queueEmpty" tabindex="-1">Добавьте видео через расширение или CLI.</p>
+        <ol class="queue-list" id="queueList"></ol>
+        <p class="source-host queue-feedback" id="queueFeedback" role="status"></p>
+      </section>
+
+      <section class="download-card" id="downloadCard" aria-labelledby="jobTitle">
         <div class="card-heading">
           <div>
             <p class="eyebrow" id="stateEyebrow">Загрузка видео</p>
-            <h1 id="jobTitle">Подготавливаем загрузку</h1>
-            <p class="source-host" id="sourceHost">Получаем данные видеопотока</p>
+            <h2 id="jobTitle">Подготавливаем загрузку</h2>
+            <p class="source-host">
+              <span id="sourceHost">Получаем данные видеопотока</span>
+              <span class="source-quality" id="sourceQuality" hidden><span aria-hidden="true">· </span><span id="qualityValue"></span></span>
+            </p>
           </div>
           <span class="state-icon is-working" id="stateIcon" aria-hidden="true">
             <span></span>
@@ -57,21 +69,34 @@
           </div>
         </dl>
 
-        <div class="notice" id="notice" hidden>
+        <div class="notice" id="notice" role="status" hidden>
           <strong id="noticeTitle">Связь временно потеряна</strong>
           <p id="noticeText">Продолжаем проверять состояние локального приложения.</p>
         </div>
 
         <div class="actions" id="actions">
-          <button class="danger-button" id="cancelButton" type="button">Отменить загрузку</button>
+          <div class="result-files" id="resultFiles" hidden aria-label="Сохранённые файлы"></div>
           <button class="primary-button" id="retryButton" type="button" hidden>Запустить и повторить</button>
+          <button class="danger-button" id="cancelButton" type="button">Отменить загрузку</button>
+          <button class="danger-button" id="removeJobButton" type="button" hidden>Убрать из очереди</button>
           <button class="primary-button" id="openFolderButton" type="button" hidden>Открыть папку</button>
+          <button class="secondary-button" id="openQueueButton" type="button" hidden>Открыть очередь</button>
           <button class="secondary-button" id="openAppButton" type="button">Открыть приложение</button>
           <button class="secondary-button" id="closeButton" type="button" hidden>Закрыть вкладку</button>
         </div>
 
         <p class="safe-close-note" id="safeCloseNote">Эту вкладку можно закрыть: после начала задачи загрузка продолжится в локальном приложении.</p>
       </section>
+      <dialog class="download-card queue-dialog" id="clearDialog" aria-labelledby="clearTitle" aria-describedby="clearDescription">
+        <form method="dialog">
+          <h2 id="clearTitle">Очистить очередь?</h2>
+          <p class="source-host" id="clearDescription"></p>
+          <div class="actions">
+            <button class="secondary-button" value="cancel" autofocus>Вернуться к очереди</button>
+            <button class="danger-button" id="confirmClearButton" value="clear">Очистить очередь</button>
+          </div>
+        </form>
+      </dialog>
     </main>
     <script src="progress.js"></script>
   </body>

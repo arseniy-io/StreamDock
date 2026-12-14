@@ -1,10 +1,17 @@
+from pathlib import Path
+from threading import Event
+
 import pytest
 
 from app.config import YTDLP_CONCURRENT_FRAGMENTS
 from app.services.downloader import (
+    DownloadCancelled,
+    VideoAnalysisError,
     YtdlpProgressTracker,
     _apply_download_range,
     build_video_format_selector,
+    download_audio,
+    download_video,
     format_duration,
     select_audio_options,
     select_subtitle_options,
@@ -13,6 +20,105 @@ from app.services.downloader import (
     validate_video_url,
     validate_time_range,
 )
+
+
+@pytest.mark.parametrize("clip", [False, True])
+def test_video_only_needs_preliminary_metadata_for_clips(tmp_path, monkeypatch, clip):
+    calls = []
+
+    class Downloader:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, *, download):
+            calls.append(download)
+            if download:
+                assert self.options["skip_unavailable_fragments"] is False
+                assert ("download_ranges" in self.options) == clip
+                path = Path(self.options["outtmpl"].replace("%(ext)s", "webm"))
+                path.write_bytes(b"finished")
+                path.with_name("media.webm.part-b0-4096-Frag8").write_bytes(b"partial")
+            return {"title": "Урок 1.2", "duration": 60}
+
+    monkeypatch.setattr("app.services.downloader.yt_dlp.YoutubeDL", Downloader)
+    original = tmp_path / "Урок 1.2.webm"
+    original.write_bytes(b"keep")
+    options = dict(start_seconds=15, end_seconds=70) if clip else {}
+    path = download_video("https://www.youtube.com/watch?v=TestClip002", 720, tmp_path,
+                          lambda *_: None, Event(), **options)
+    assert calls == ([False, True] if clip else [True])
+    assert path.read_bytes() == b"finished" and original.read_bytes() == b"keep"
+    if clip:
+        assert path.name == f"Урок 1.2 - фрагмент {format_duration(15)}-{format_duration(60)}.webm".replace(":", "_")
+    else:
+        assert path.name == "Урок 1.2 (2).webm"
+
+
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_new_file_appearing_at_save_is_preserved_even_for_unlisted_suffix(tmp_path, monkeypatch, kind):
+    extension = "mp4" if kind == "video" else "flac"
+    other = tmp_path / f"Урок.{extension}"
+
+    class Downloader:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, *, download):
+            Path(self.options["outtmpl"].replace("%(ext)s", extension)).write_bytes(b"finished")
+            return {"title": "Урок"}
+
+    def create_other(stage, *_):
+        if stage == "saving":
+            other.write_bytes(b"existing")
+
+    monkeypatch.setattr("app.services.downloader.yt_dlp.YoutubeDL", Downloader)
+    url = "https://www.youtube.com/watch?v=TestClip002"
+    if kind == "video":
+        saved = download_video(url, 720, tmp_path, create_other, Event())
+    else:
+        saved = download_audio(url, "original", 192, tmp_path, create_other, Event())
+    assert saved.name == f"Урок (2).{extension}" and saved.read_bytes() == b"finished"
+    assert other.read_bytes() == b"existing"
+    if kind == "audio":
+        with pytest.raises(VideoAnalysisError):
+            download_audio(url, "mp3", 192, tmp_path, lambda *_: None, Event())
+        assert set(tmp_path.iterdir()) == {saved, other}
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_cancel_after_publish_removes_only_the_owned_file(tmp_path, replacement):
+    from app.services.downloader import _save_download
+
+    event = Event()
+    source = tmp_path / "work.mp4"
+    source.write_bytes(b"our file")
+    destination = tmp_path / "Видео.mp4"
+
+    def cancel(stage, *_):
+        if stage == "completed":
+            if replacement:
+                destination.rename(tmp_path / "renamed.mp4")
+                destination.write_bytes(b"other file")
+            event.set()
+
+    with pytest.raises(DownloadCancelled):
+        _save_download(source, tmp_path, "Видео", cancel, event)
+    if replacement:
+        assert destination.read_bytes() == b"other file"
+    else:
+        assert not destination.exists()
 
 
 def test_multitrack_progress_is_cumulative_and_never_restarts() -> None:
@@ -195,6 +301,8 @@ def test_multitrack_progress_uses_fragments_when_current_total_is_unknown() -> N
         "https://www.youtube.com/watch?v=abcdefghijk",
         "https://youtu.be/abcdefghijk",
         "http://m.youtube.com/watch?v=abcdefghijk",
+        "https://www.youtube.com/shorts/1TestClip01",
+        "https://m.youtube.com/shorts/1TestClip01?feature=share",
         "https://rutube.ru/video/abcdefghijk/",
         "https://vkvideo.ru/video-1_2",
         "https://vimeo.com/123456789",

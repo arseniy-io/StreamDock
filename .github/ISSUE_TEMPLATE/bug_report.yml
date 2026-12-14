@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за сообщение. Не прикладывайте cookies, токены, приватные ссылки, личные видео или полные логи. Об уязвимости сообщайте по инструкции из SECURITY.md.
+        Не прикладывайте cookies, токены, приватные ссылки, личные видео или полные логи. Для уязвимостей используйте [приватное сообщение](https://github.com/arseniy-io/StreamDock/security/advisories/new).
 
   - type: textarea
     id: problem
@@ -40,7 +40,7 @@ body:
     attributes:
       label: Версия StreamDock
       description: Укажите номер релиза или commit, если он известен.
-      placeholder: 0.4.2 или abc1234
+      placeholder: Номер версии или короткий идентификатор коммита
 
   - type: textarea
     id: environment

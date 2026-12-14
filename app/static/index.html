@@ -9,7 +9,7 @@
     svg { width: 24px; height: 24px; }
     [hidden] { display: none !important; }
   </style>
-  <link rel="stylesheet" href="./styles.css?v=20260719-3">
+  <link rel="stylesheet" href="./styles.css?v=20261026-instagram-local">
 </head>
 <body>
   <section id="file-mode-notice" class="file-mode-notice" hidden aria-labelledby="file-mode-title">
@@ -35,7 +35,7 @@
           <div class="title-line">
             <h1 id="link-title">Ссылка на медиа</h1>
           </div>
-          <p>YouTube и другие поддерживаемые видео- и аудиоисточники</p>
+          <p>YouTube, Instagram и другие поддерживаемые видео- и аудиоисточники</p>
         </div>
         <button id="queue-toggle" class="quiet-action queue-toggle" type="button"
                 aria-expanded="false" aria-controls="queue-panel">
@@ -131,6 +131,10 @@
           <span class="local-file-action">Выбрать файл</span>
         </label>
         <p id="local-file-status" class="local-file-status" role="status" aria-live="polite"></p>
+        <label id="local-bundle-field" class="setting-field local-bundle-field hidden" for="local-bundle-select">
+          <span>Папка ролика</span>
+          <select id="local-bundle-select" aria-describedby="local-file-status"></select>
+        </label>
       </div>
     </section>
 
@@ -186,10 +190,14 @@
         </article>
 
         <div class="format-picker">
+          <div id="instagram-details-option" class="transcript-options instagram-details hidden">
+            <label><input id="instagram-include-details" type="checkbox" checked aria-describedby="instagram-details-hint"><span><strong>Сохранить подробную информацию о ролике</strong><small id="instagram-details-hint">Автор, дата публикации, описание, доступная статистика и обложка</small></span></label>
+            <p id="instagram-details-error" class="field-error" role="status" aria-live="polite"></p>
+          </div>
           <div class="tabs" role="tablist" aria-label="Тип файла">
             <button id="video-tab" class="tab-button active" type="button" role="tab" aria-selected="true" aria-controls="video-panel" data-tab="video">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="4" width="15" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="m8 8 4.5 2L8 12V8Z" fill="currentColor"/></svg>
-              Видео
+              <span class="tab-label">Видео</span>
             </button>
             <button id="audio-tab" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="audio-panel" data-tab="audio">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M8 14.5V5.8l7-1.5V13M8 8l7-1.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5.5" cy="14.5" r="2.5" stroke="currentColor" stroke-width="1.4"/><circle cx="12.5" cy="13" r="2.5" stroke="currentColor" stroke-width="1.4"/></svg>
@@ -197,7 +205,7 @@
             </button>
             <button id="transcript-tab" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="transcript-panel" data-tab="transcript">
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 3.5h7l3 3V16.5H5v-13Z" stroke="currentColor" stroke-width="1.4"/><path d="M12 3.5v3h3M7.5 10h5M7.5 13h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-              Текст
+              <span class="tab-label">Текст</span>
             </button>
           </div>
 
@@ -396,6 +404,6 @@
 
   </main>
 
-  <script src="./app.js?v=20260719-3" defer></script>
+  <script src="./app.js?v=20261026-instagram-local" defer></script>
 </body>
 </html>

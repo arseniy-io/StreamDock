@@ -20,7 +20,7 @@
 }
 
 body {
-  width: 380px;
+  width: 440px;
   min-height: 340px;
   margin: 0;
   overflow-x: hidden;
@@ -29,6 +29,31 @@ body {
 
 button {
   font: inherit;
+}
+
+.instagram-details { margin-bottom: 12px; }
+.instagram-details[hidden] { display: none; }
+.instagram-details label { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; padding: 8px 0; cursor: pointer; }
+.instagram-details span { min-width: 0; overflow-wrap: anywhere; }
+.instagram-details strong, .instagram-details small { display: block; line-height: 1.5; }
+.instagram-details strong { font-size: 13px; font-weight: 600; }
+.instagram-details small { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.instagram-details input { appearance: none; display: grid; place-content: center; width: 16px; height: 16px; flex: 0 0 16px; margin: 3px 0 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); cursor: pointer; transition: border-color 160ms ease, background-color 160ms ease; }
+.instagram-details input::before { content: ""; width: 8px; height: 4px; border-bottom: 2px solid var(--surface); border-left: 2px solid var(--surface); transform: translateY(-1px) rotate(-45deg) scale(0); }
+.instagram-details input:hover { border-color: var(--accent); }
+.instagram-details input:checked { border-color: var(--accent); background: var(--accent); }
+.instagram-details input:checked::before { transform: translateY(-1px) rotate(-45deg) scale(1); }
+.instagram-details input:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.instagram-details input:disabled { opacity: .6; cursor: not-allowed; }
+.instagram-details label:has(input:disabled) { opacity: .65; cursor: not-allowed; }
+.instagram-details input[aria-invalid="true"] { border-color: var(--danger); }
+.instagram-details p:empty { display: none; }
+
+/* В настоящем popup ширина задаётся явно: 100vw зависит от его собственного
+   окна и мешает Chrome рассчитать нужный размер. Адаптивность нужна только
+   для предпросмотра расширения в обычной вкладке. */
+body.is-page-preview {
+  width: min(440px, 100vw);
 }
 
 .popup-shell {
@@ -305,6 +330,10 @@ h2 {
   overscroll-behavior: contain;
 }
 
+.stream-list.is-instagram {
+  max-height: none;
+}
+
 .stream-card {
   min-width: 0;
   padding: 13px;
@@ -342,6 +371,16 @@ h2 {
   margin: -4px 0 10px;
   font-size: 11px;
   line-height: 1.4;
+}
+
+.stream-card.is-instagram .stream-card__host {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.stream-card.is-instagram .kind-badge {
+  flex: 0 0 auto;
 }
 
 .stream-card__warning {

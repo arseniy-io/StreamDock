@@ -12,10 +12,13 @@ from typing import Callable
 from urllib.parse import urlparse
 
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from app.config import YTDLP_CONCURRENT_FRAGMENTS
 from app.models.schemas import AudioOption, SubtitleOption, VideoInfoResponse, VideoQuality
-from app.services.file_manager import sanitize_filename, unique_output_stem
+from app.services.file_manager import finished_downloads, publish_outputs, sanitize_filename
+from app.services.instagram import canonical_instagram_url
+from app.services.youtube import youtube_sign_in_error
 
 
 SUPPORTED_MEDIA_DOMAINS = {
@@ -30,6 +33,7 @@ SUPPORTED_MEDIA_DOMAINS = {
     "tiktok.com": "TikTok",
     "twitch.tv": "Twitch",
     "soundcloud.com": "SoundCloud",
+    "instagram.com": "Instagram",
 }
 
 def find_ffmpeg_directory() -> Path | None:
@@ -53,8 +57,10 @@ def find_ffmpeg_directory() -> Path | None:
 FFMPEG_DIRECTORY = find_ffmpeg_directory()
 YTDLP_RUNTIME_OPTIONS = {
     "js_runtimes": {"node": {}},
+    "skip_unavailable_fragments": False,
     **({"ffmpeg_location": str(FFMPEG_DIRECTORY)} if FFMPEG_DIRECTORY else {}),
 }
+VIDEO_WITH_AUDIO_FILTERS = "[vcodec!=?none][acodec!=?none]"
 
 
 class VideoAnalysisError(RuntimeError):
@@ -71,10 +77,17 @@ def validate_video_url(url: str) -> str:
         raise ValueError("Введите корректную ссылку с http:// или https://")
 
     host = (parsed.hostname or "").lower().rstrip(".")
+    if host in {"web.telegram.org", "t.me", "telegram.me"}:
+        raise ValueError("Откройте видео в Telegram Web в Chrome, включите его и нажмите расширение StreamDock. Видео скачивается через открытую вкладку")
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        instagram_url = canonical_instagram_url(url.strip())
+        if not instagram_url:
+            raise ValueError("Вставьте ссылку на отдельный ролик Instagram. Откройте ролик в профиле и скопируйте его адрес")
+        return instagram_url
     if not any(host == domain or host.endswith(f".{domain}") for domain in SUPPORTED_MEDIA_DOMAINS):
         raise ValueError(
             "Источник пока не поддерживается. Используйте YouTube, Rutube, VK Video, Vimeo, "
-            "Dailymotion, TikTok, Twitch или SoundCloud"
+            "Dailymotion, TikTok, Twitch, SoundCloud или Instagram"
         )
     return url.strip()
 
@@ -234,7 +247,11 @@ def _apply_download_range(options: dict, selected_range: tuple[float, float] | N
 
 
 def _friendly_yt_dlp_error(message: str) -> str:
+    if sign_in_error := youtube_sign_in_error(message):
+        return sign_in_error
     lowered = message.lower()
+    if "instagram" in lowered and any(word in lowered for word in ("login", "log in", "logged-in", "cookies", "unavailable")):
+        return "Ролик Instagram недоступен по прямой ссылке. Откройте его в Chrome и скачайте через расширение StreamDock"
     if "private video" in lowered:
         return "Видео приватное и недоступно для скачивания"
     if "video unavailable" in lowered or "not available" in lowered:
@@ -255,6 +272,8 @@ def analyze_video(url: str) -> VideoInfoResponse:
         "extract_flat": False,
         "socket_timeout": 20,
     }
+    if canonical_instagram_url(safe_url):
+        options.update(impersonate=ImpersonateTarget("chrome"), playlist_items="1")
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(safe_url, download=False)
@@ -265,13 +284,27 @@ def analyze_video(url: str) -> VideoInfoResponse:
 
     if not isinstance(info, dict):
         raise VideoAnalysisError("Сервис не вернул информацию о видео")
+    if canonical_instagram_url(safe_url) and info.get("entries"):
+        info = next((entry for entry in info["entries"] if isinstance(entry, dict)), {})
     formats = info.get("formats") or []
     qualities = select_video_qualities(formats)
     audio_options = select_audio_options(formats)
     if not qualities and not audio_options:
         raise VideoAnalysisError("Для этой ссылки не найдено доступных медиаформатов")
 
-    up_to_1080 = [quality.height for quality in qualities if quality.height <= 1080]
+    display_heights = {}
+    if canonical_instagram_url(safe_url):
+        # Для вертикального 1080x1920 привычное обозначение качества - 1080p.
+        # В загрузчик передаётся настоящая высота, поэтому выбор остаётся точным.
+        for quality in qualities:
+            widths = [item["width"] for item in formats if item.get("height") == quality.height
+                      and isinstance(item.get("width"), (int, float)) and item["width"] > 0]
+            display_height = int(min(quality.height, max(widths, default=quality.height)))
+            quality.label = f"{display_height}p"
+            display_heights[quality.height] = display_height
+        if str(info.get("title") or "").startswith("Video by "):
+            info["title"] = f"Ролик Instagram от {info.get('channel') or info.get('uploader') or 'автора'}"
+    up_to_1080 = [quality.height for quality in qualities if display_heights.get(quality.height, quality.height) <= 1080]
     default_quality = (
         max(up_to_1080)
         if up_to_1080
@@ -536,7 +569,7 @@ def build_video_format_selector(height: int) -> str:
         f"bestvideo[height={height}]+bestaudio/"
         f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
         f"bestvideo[height<={height}]+bestaudio/"
-        f"best[height<={height}]"
+        f"best[height<={height}]{VIDEO_WITH_AUDIO_FILTERS}"
     )
 
 
@@ -550,6 +583,32 @@ def _cleanup_directory_when_released(directory: Path) -> None:
             return
         except OSError:
             time.sleep(0.5)
+
+
+def _save_download(
+    source: Path,
+    output_directory: Path,
+    title: str,
+    progress_callback: ProgressCallback,
+    cancel_event: Event,
+    *,
+    audio: bool = False,
+    alternatives: tuple[str, ...] = (),
+) -> Path:
+    progress_callback("saving", None, "Сохраняем аудиофайл" if audio else "Сохраняем готовый файл", None)
+    if cancel_event.is_set():
+        raise DownloadCancelled("Загрузка отменена")
+    try:
+        with publish_outputs(output_directory, title, {source.suffix.lower(): source},
+                             alternatives=alternatives) as paths:
+            if cancel_event.is_set():
+                raise DownloadCancelled("Загрузка отменена")
+            progress_callback("completed", 100, "Аудио сохранено" if audio else "Видео сохранено", None)
+            if cancel_event.is_set():
+                raise DownloadCancelled("Загрузка отменена")
+            return paths[0]
+    except OSError as exc:
+        raise VideoAnalysisError("Не удалось сохранить файл. Проверьте свободное место и доступ к папке") from exc
 
 
 def download_video(
@@ -567,37 +626,27 @@ def download_video(
     output_directory.mkdir(parents=True, exist_ok=True)
     progress_callback("preparing", None, "Получаем информацию о видео", None)
 
-    metadata_options = {
-        **YTDLP_RUNTIME_OPTIONS,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-    }
     try:
-        with yt_dlp.YoutubeDL(metadata_options) as ydl:
-            metadata = ydl.extract_info(safe_url, download=False)
+        selected_range = validate_time_range(start_seconds, end_seconds)
+        if selected_range is not None:
+            # Только для вырезки нужно заранее сверить границы с длительностью.
+            with yt_dlp.YoutubeDL({
+                **YTDLP_RUNTIME_OPTIONS, "quiet": True, "no_warnings": True, "skip_download": True,
+                "noplaylist": True, "socket_timeout": 20,
+            }) as ydl:
+                metadata = ydl.extract_info(safe_url, download=False)
+            if not isinstance(metadata, dict):
+                raise VideoAnalysisError("Не удалось получить информацию о видео")
+            selected_range = validate_time_range(*selected_range, metadata.get("duration"))
     except yt_dlp.utils.DownloadError as exc:
         raise VideoAnalysisError(_friendly_yt_dlp_error(str(exc))) from exc
-
-    if cancel_event.is_set():
-        raise DownloadCancelled("Загрузка отменена")
-    if not isinstance(metadata, dict):
-        raise VideoAnalysisError("Не удалось получить информацию о видео")
-
-    try:
-        selected_range = validate_time_range(start_seconds, end_seconds, metadata.get("duration"))
     except ValueError as exc:
         raise VideoAnalysisError(str(exc)) from exc
 
-    title_suffix = ""
-    if selected_range is not None:
-        title_suffix = f" - фрагмент {format_duration(selected_range[0])}-{format_duration(selected_range[1])}"
-    title = sanitize_filename(f"{metadata.get('title') or 'video'}{title_suffix}")
-    destination_stem = unique_output_stem(output_directory, title)
+    if cancel_event.is_set():
+        raise DownloadCancelled("Загрузка отменена")
     work_directory = Path(tempfile.mkdtemp(prefix="local-video-"))
-    work_stem = work_directory / title
+    work_stem = work_directory / "media"
     output_template = f"{work_stem}.%(ext)s"
     selected_format = build_video_format_selector(height)
 
@@ -675,7 +724,7 @@ def download_video(
     try:
         try:
             with yt_dlp.YoutubeDL(download_options) as ydl:
-                ydl.extract_info(safe_url, download=True)
+                info = ydl.extract_info(safe_url, download=True)
         except DownloadCancelled:
             raise
         except yt_dlp.utils.DownloadError as exc:
@@ -687,31 +736,16 @@ def download_video(
                 raise DownloadCancelled("Загрузка отменена") from exc
             raise VideoAnalysisError("Не удалось скачать или обработать видео") from exc
 
-        final_path = work_stem.with_suffix(".mp4")
-        if not final_path.is_file():
-            candidates = sorted(
-                work_directory.glob(f"{work_stem.name}.*"),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-            candidates = [path for path in candidates if path.is_file() and not path.name.endswith((".part", ".ytdl"))]
-            if not candidates:
-                raise VideoAnalysisError("Загрузка завершилась, но итоговый файл не найден")
-            final_path = candidates[0]
-
-        destination_path = destination_stem.with_suffix(final_path.suffix)
-        progress_callback("saving", None, "Сохраняем готовый файл", None)
-        for attempt in range(10):
-            try:
-                shutil.move(str(final_path), str(destination_path))
-                break
-            except PermissionError as exc:
-                if attempt == 9:
-                    raise VideoAnalysisError("Не удалось сохранить файл: папка занята другой программой") from exc
-                time.sleep(0.25)
-
-        progress_callback("completed", 100, "Видео сохранено", None)
-        return destination_path.resolve()
+        if not isinstance(info, dict):
+            raise VideoAnalysisError("Не удалось получить информацию о видео")
+        candidates = finished_downloads(work_stem)
+        if not candidates:
+            raise VideoAnalysisError("Загрузка завершилась, но итоговый файл не найден")
+        final_path = max(candidates, key=lambda path: (path.suffix == ".mp4", path.stat().st_mtime))
+        title = info.get("title") or "video"
+        if selected_range is not None:
+            title += f" - фрагмент {format_duration(selected_range[0])}-{format_duration(selected_range[1])}"
+        return _save_download(final_path, output_directory, title, progress_callback, cancel_event)
     finally:
         cleanup_work_directory()
 
@@ -836,25 +870,15 @@ def download_audio(
         extensions = (".mp3",) if output_format == "mp3" else (".m4a",) if output_format == "m4a" else (
             ".m4a", ".webm", ".opus", ".ogg", ".aac", ".mp3",
         )
-        destination_stem = unique_output_stem(output_directory, title, extensions)
-        candidates = [
-            path
-            for path in work_directory.glob("source.*")
-            if path.is_file() and not path.name.endswith((".part", ".ytdl"))
-        ]
+        candidates = finished_downloads(work_directory / "source")
         expected_suffix = f".{output_format}" if output_format != "original" else None
         if expected_suffix:
-            matching = [path for path in candidates if path.suffix.lower() == expected_suffix]
-            if matching:
-                candidates = matching
+            candidates = [path for path in candidates if path.suffix.lower() == expected_suffix]
         if not candidates:
             raise VideoAnalysisError("Аудио скачалось, но итоговый файл не найден")
         final_path = max(candidates, key=lambda path: path.stat().st_mtime)
-        destination_path = destination_stem.with_suffix(final_path.suffix.lower())
-        progress_callback("saving", None, "Сохраняем аудиофайл", None)
-        shutil.move(str(final_path), str(destination_path))
-        progress_callback("completed", 100, "Аудио сохранено", None)
-        return destination_path.resolve()
+        return _save_download(final_path, output_directory, title, progress_callback, cancel_event,
+                              audio=True, alternatives=extensions)
     finally:
         shutil.rmtree(work_directory, ignore_errors=True)
 
@@ -873,6 +897,8 @@ def format_size(value: int | float | None) -> str:
 
 
 def _friendly_download_error(message: str) -> str:
+    if sign_in_error := youtube_sign_in_error(message):
+        return sign_in_error
     lowered = message.lower()
     if "ffmpeg" in lowered:
         return "Не удалось обработать видео через FFmpeg. Проверьте установку FFmpeg"
@@ -886,6 +912,8 @@ def _friendly_download_error(message: str) -> str:
 
 
 def _friendly_audio_download_error(message: str) -> str:
+    if sign_in_error := youtube_sign_in_error(message):
+        return sign_in_error
     lowered = message.lower()
     if "ffmpeg" in lowered:
         return "Не удалось обработать аудио через FFmpeg. Проверьте установку FFmpeg"

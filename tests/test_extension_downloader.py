@@ -2,10 +2,14 @@ import os
 import shutil
 import socket
 from threading import Event, Thread
+from types import SimpleNamespace
 
 import pytest
 
+from app.services import file_manager
+from app.services.download_checkpoint import DownloadCheckpoint
 from app.services.extension_downloader import (
+    _configure_windows_curl_certs,
     download_extension_stream,
     normalize_extension_stream_url,
     sanitize_extension_headers,
@@ -16,6 +20,30 @@ from app.services.downloader import DownloadCancelled, VideoAnalysisError
 
 def _resolved_address(ip: str) -> list[tuple]:
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Настройка применяется только в Windows")
+@pytest.mark.parametrize("verify", [True, "C:/доверенные/пользовательский.pem"])
+def test_curl_certs_keep_trust_bundle_with_utf8_mode(monkeypatch, verify) -> None:
+    from curl_cffi.const import CurlOpt
+
+    bundled = "C:/проекты/cacert.pem"
+    monkeypatch.setattr("certifi.where", lambda: bundled)
+    monkeypatch.setattr("curl_cffi.curl.DEFAULT_CACERT", bundled)
+    monkeypatch.setattr("app.services.extension_downloader.locale.getencoding", lambda: "cp1251")
+    monkeypatch.setattr("app.services.extension_downloader.locale.getpreferredencoding", lambda _: "utf-8")
+
+    session = SimpleNamespace(verify=verify, curl_options={})
+    handler = SimpleNamespace(_create_instance=lambda **_kwargs: session)
+    ydl = SimpleNamespace(_request_director=SimpleNamespace(handlers={"CurlCFFI": handler}))
+    _configure_windows_curl_certs(ydl)
+
+    assert handler._create_instance(cookiejar=None) is session
+    assert session.verify == verify
+    assert session.curl_options == {
+        CurlOpt.CAINFO: (bundled if verify is True else verify).encode("cp1251"),
+        CurlOpt.PROXY_CAINFO: bundled.encode("cp1251"),
+    }
 
 
 def test_validate_public_media_url_accepts_public_server(monkeypatch) -> None:
@@ -64,12 +92,12 @@ def test_sanitize_extension_headers_rejects_line_breaks() -> None:
 
 def test_normalize_extension_stream_url_uses_kinescope_master_playlist() -> None:
     child_url = (
-        "https://kinescope.io/b89e8cab-2c45-40a7-9677-a0fc1c8625f3/"
+        "https://kinescope.io/00000000-0000-4000-9000-000000000001/"
         "media.m3u8?type=video&quality=1080"
     )
 
     assert normalize_extension_stream_url(child_url) == (
-        "https://kinescope.io/b89e8cab-2c45-40a7-9677-a0fc1c8625f3/"
+        "https://kinescope.io/00000000-0000-4000-9000-000000000001/"
         "master.m3u8?type=video&quality=1080"
     )
 
@@ -96,6 +124,9 @@ def test_download_extension_stream_normalizes_kinescope_child_url(monkeypatch, t
             self.options = options
             captured.update(options)
 
+        def urlopen(self, _request):
+            pytest.fail("Тест нормализации URL не обращается к сети")
+
         def __enter__(self):
             return self
 
@@ -109,7 +140,7 @@ def test_download_extension_stream_normalizes_kinescope_child_url(monkeypatch, t
                 destination.write(b"video-with-audio")
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
     download_extension_stream(
@@ -152,7 +183,7 @@ def test_download_extension_stream_passes_safe_headers_and_saves_file(monkeypatc
             return {"url": url, "download": download}
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
     result = download_extension_stream(
@@ -168,7 +199,7 @@ def test_download_extension_stream_passes_safe_headers_and_saves_file(monkeypatc
     assert result.is_file()
     assert result.read_bytes() == b"test-video"
     assert result.name == "Тестовый эфир.mp4"
-    assert captured["format"] == "bestvideo+bestaudio/best"
+    assert captured["format"] == "bestvideo+bestaudio/best[vcodec!=?none][acodec!=?none]"
     assert captured["http_headers"] == {"Authorization": "Bearer test"}
     assert "impersonate" not in captured
     assert not any(stage == "downloading" and progress == 100 for stage, progress, _ in updates)
@@ -197,7 +228,10 @@ def test_download_extension_stream_reports_one_progress_for_video_and_audio(
                 destination.write(b"test-video")
 
             hook = self.options["progress_hooks"][0]
-            video_info = {"format_id": "video", "vcodec": "h264", "acodec": "none"}
+            for name in ("VerifySavedSource", "CaptureMetadata"):
+                for status in ("started", "finished"):
+                    self.options["postprocessor_hooks"][0]({"status": status, "postprocessor": name})
+            video_info = {"format_id": "video", "vcodec": "h264", "acodec": "none", "width": 1080, "height": 1920}
             audio_info = {"format_id": "audio", "vcodec": "none", "acodec": "aac"}
             for status, downloaded_bytes in (("downloading", 50), ("finished", 100)):
                 hook(
@@ -228,7 +262,7 @@ def test_download_extension_stream_reports_one_progress_for_video_and_audio(
             return {"url": url, "download": download}
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, 1440))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
     result = download_extension_stream(
@@ -251,6 +285,7 @@ def test_download_extension_stream_reports_one_progress_for_video_and_audio(
     assert downloaded_bytes == sorted(downloaded_bytes)
     assert "Скачиваем видеодорожку" in {update[2] for update in downloading}
     assert "Скачиваем аудиодорожку" in {update[2] for update in downloading}
+    assert {update[3]["video_quality"] for update in downloading} == {1080}
     assert max(index for index, update in enumerate(updates) if update[0] == "downloading") < min(
         index for index, update in enumerate(updates) if update[0] == "processing"
     )
@@ -258,6 +293,7 @@ def test_download_extension_stream_reports_one_progress_for_video_and_audio(
     assert processing
     assert all(update[1] == progresses[-1] for update in processing)
     assert all(update[1] is not None and update[1] < 100 for update in processing)
+    assert next(update[3] for update in updates if update[0] == "saving") == {"video_quality": 1440}
     assert sum(update[0] == "completed" and update[1] == 100 for update in updates) == 1
     assert result.name == "Тестовый эфир.mp4"
 
@@ -329,7 +365,7 @@ def test_download_extension_stream_serializes_parallel_progress_callbacks(
         updates.append((stage, progress, message, details))
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
     download_extension_stream(
@@ -358,25 +394,33 @@ def test_download_extension_stream_rejects_single_track(monkeypatch, tmp_path) -
         def __exit__(self, *args):
             return False
 
+        def add_post_processor(self, *_args, **_kwargs):
+            pass
+
         def extract_info(self, url, download):
             output_path = self.options["outtmpl"].replace("%(ext)s", "mp4")
             with open(output_path, "wb") as destination:
                 destination.write(b"video-only")
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, False))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, False, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
-    with pytest.raises(VideoAnalysisError, match=r"Видео \+ звук"):
+    url = "https://media.example.com/2160p.mp4"
+    checkpoint = DownloadCheckpoint(tmp_path, url)
+    with pytest.raises(VideoAnalysisError, match="видео со звуком"):
         download_extension_stream(
-            "https://media.example.com/2160p.mp4",
+            url,
             "Тестовый эфир",
             "video",
             {},
             tmp_path,
             lambda *args: None,
             Event(),
+            checkpoint=checkpoint,
         )
+    assert not checkpoint.directory.exists()
+    assert not list(tmp_path.glob("*.mp4"))
 
 
 def test_download_extension_stream_removes_destination_when_cancelled_after_move(
@@ -399,17 +443,17 @@ def test_download_extension_stream_removes_destination_when_cancelled_after_move
             with open(output_path, "wb") as destination:
                 destination.write(b"video-with-audio")
 
-    real_replace = os.replace
+    real_place = file_manager._place_exclusive
 
     def cancel_after_move(source, destination):
-        result = real_replace(source, destination)
+        result = real_place(source, destination)
         cancel_event.set()
         return result
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
-    monkeypatch.setattr("app.services.extension_downloader.os.replace", cancel_after_move)
+    monkeypatch.setattr(file_manager, "_place_exclusive", cancel_after_move)
 
     with pytest.raises(DownloadCancelled):
         download_extension_stream(
@@ -447,7 +491,7 @@ def test_download_extension_stream_preserves_existing_file_with_actual_suffix(
                 destination.write(b"new-video")
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
 
     result = download_extension_stream(
@@ -484,19 +528,20 @@ def test_download_extension_stream_does_not_delete_replacement_after_publish_fai
                 destination.write(b"new-video")
 
     replacement_path: list = []
+    real_place = file_manager._place_exclusive
 
     def replace_with_external_file(source, destination):
-        path = type(tmp_path)(destination)
-        if not replacement_path:
-            path.unlink()
-            path.write_bytes(b"external-file")
-            replacement_path.append(path)
-        raise PermissionError("locked")
+        identity = real_place(source, destination)
+        replacement = tmp_path / "replacement.mp4"
+        replacement.write_bytes(b"external-file")
+        replacement.replace(destination)
+        replacement_path.append(destination)
+        return identity
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
-    monkeypatch.setattr("app.services.extension_downloader.os.replace", replace_with_external_file)
+    monkeypatch.setattr(file_manager, "_place_exclusive", replace_with_external_file)
     monkeypatch.setattr("app.services.extension_downloader.time.sleep", lambda _seconds: None)
 
     with pytest.raises(VideoAnalysisError, match="Не удалось сохранить файл"):
@@ -532,12 +577,12 @@ def test_cancel_waits_until_locked_temporary_directory_is_removed(monkeypatch, t
             with open(output_path, "wb") as destination:
                 destination.write(b"video-with-audio")
 
-    real_replace = os.replace
+    real_place = file_manager._place_exclusive
     real_rmtree = shutil.rmtree
     cleanup_attempts = 0
 
     def cancel_after_move(source, destination):
-        result = real_replace(source, destination)
+        result = real_place(source, destination)
         cancel_event.set()
         return result
 
@@ -549,9 +594,9 @@ def test_cancel_waits_until_locked_temporary_directory_is_removed(monkeypatch, t
         return real_rmtree(path)
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
-    monkeypatch.setattr("app.services.extension_downloader.os.replace", cancel_after_move)
+    monkeypatch.setattr(file_manager, "_place_exclusive", cancel_after_move)
     monkeypatch.setattr("app.services.extension_downloader.shutil.rmtree", temporarily_locked_rmtree)
     monkeypatch.setattr("app.services.extension_downloader.time.sleep", lambda _seconds: None)
 
@@ -597,7 +642,7 @@ def test_download_extension_stream_removes_destination_when_cancel_arrives_durin
         return real_rmtree(path)
 
     monkeypatch.setattr("app.services.extension_downloader.validate_public_media_url", lambda url: url)
-    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True))
+    monkeypatch.setattr("app.services.extension_downloader.probe_media_tracks", lambda path: (True, True, None))
     monkeypatch.setattr("app.services.extension_downloader.yt_dlp.YoutubeDL", FakeYoutubeDL)
     monkeypatch.setattr("app.services.extension_downloader.shutil.rmtree", cancel_during_temp_cleanup)
 

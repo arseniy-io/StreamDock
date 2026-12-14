@@ -7,12 +7,43 @@ import faster_whisper
 import pytest
 
 from app.config import WHISPER_BEAM_SIZE, WHISPER_CPU_BATCH_SIZE, WHISPER_CPU_THREADS
-from app.services import transcriber
+from app.services import file_manager, transcriber
 from app.services.downloader import DownloadCancelled
 from app.services.gigaam_transcriber import GigaamSegment
 from app.services.markdown_builder import TranscriptSegment
 from app.services.subtitle_transcriber import SubtitleTrack, SubtitleTranscript
 from app.services.speaker_diarizer import SpeakerTurn
+
+
+@pytest.mark.parametrize("failure", ["format", "publish", "cancel"])
+def test_failed_text_batch_leaves_no_partial_or_replaced_files(tmp_path, monkeypatch, failure):
+    existing = tmp_path / "Урок - транскрибация.txt"
+    existing.write_bytes(b"keep")
+    event = Event()
+    place = file_manager._place_exclusive
+
+    def build_text(*args, **kwargs):
+        if failure == "format":
+            raise OSError("no space")
+        return "Текст"
+
+    def place_file(source, destination):
+        if destination.suffix == ".txt" and failure == "publish":
+            raise OSError("no space")
+        return place(source, destination)
+
+    def cancel(stage, *_):
+        if failure == "cancel" and stage == "completed":
+            event.set()
+
+    monkeypatch.setattr(transcriber, "build_markdown", lambda *args, **kwargs: "Текст MD")
+    monkeypatch.setattr(transcriber, "build_text", build_text)
+    monkeypatch.setattr(file_manager, "_place_exclusive", place_file)
+    with pytest.raises(DownloadCancelled if failure == "cancel" else transcriber.TranscriptionError):
+        transcriber._save_outputs(tmp_path, SimpleNamespace(title="Урок"), [], [], ("md", "txt"), True,
+                                  cancel_event=event, progress_callback=cancel)
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"keep"
 
 
 def test_cpu_model_uses_optimized_resource_profile(monkeypatch) -> None:
@@ -419,3 +450,13 @@ def test_technical_glossary_prioritizes_custom_and_metadata_terms() -> None:
     assert glossary[0] == "Argo CD"
     assert "Kubernetes" in glossary
     assert "Docker" in glossary
+
+
+def test_instagram_bundle_identifier_is_not_a_speech_hint() -> None:
+    metadata = {"title": "Ролик Instagram TestReelC03", "recognition_title": "Ролик"}
+    glossary = transcriber._technical_glossary(metadata, custom_terms=("Docker",))
+
+    assert "Docker" in glossary
+    assert "Instagram" not in glossary
+    assert "TestReelC03" not in glossary
+    assert metadata["title"] == "Ролик Instagram TestReelC03"

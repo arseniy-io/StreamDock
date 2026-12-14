@@ -39,6 +39,27 @@ def test_task_manager_completes_download(monkeypatch, tmp_path: Path) -> None:
     assert completed.files[0].name == "result.mp4"
 
 
+@pytest.mark.parametrize("kind", ["audio", "video"])
+@pytest.mark.parametrize("error", [
+    OSError("private-path"),
+    VideoAnalysisError("Нет доступа к https://media.example/private-url\nToken=private-token"),
+])
+def test_download_failures_do_not_expose_internal_diagnostics(monkeypatch, tmp_path, kind, error):
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(f"app.services.task_manager.download_{kind}", fail)
+    manager = TaskManager(tmp_path)
+    url = "https://youtu.be/abcdefghijk"
+    task = (manager.create_video_download(url, 720) if kind == "video"
+            else manager.create_audio_download(url, output_format="mp3", bitrate_kbps=192))
+    wait_for_terminal(manager, task.task_id)
+    assert task.status == "failed" and task.error
+    assert "private-" not in task.error and "media.example" not in task.error
+    if isinstance(error, VideoAnalysisError):
+        assert "Нет доступа" in task.error
+
+
 def test_task_manager_cancels_download(monkeypatch, tmp_path: Path) -> None:
     def fake_download(url, height, output_directory, progress_callback, cancel_event):
         progress_callback("downloading", 5, "Скачиваем")
@@ -195,6 +216,7 @@ def test_extension_download_is_idempotent_for_client_request(monkeypatch, tmp_pa
         output_directory,
         progress_callback,
         cancel_event,
+        **options,
     ):
         result = output_directory / "extension.mp4"
         result.write_bytes(b"video")
@@ -220,6 +242,7 @@ def test_extension_download_is_idempotent_for_client_request(monkeypatch, tmp_pa
     assert second is first
     assert len(manager._tasks) == 1
     wait_for_terminal(manager, first.task_id)
+    assert first.status == "completed"
 
 
 def test_task_manager_completes_transcription(monkeypatch, tmp_path: Path) -> None:
@@ -355,6 +378,7 @@ def test_task_manager_transcribes_local_file_and_removes_temporary_copy(monkeypa
     task = manager.create_file_transcription(
         source,
         "lesson.mp4",
+        temporary_upload=True,
         model_name="large-v3",
         language="ru",
         formats=("md",),
